@@ -9,6 +9,14 @@ Was die App kann und welche Datei wofür zuständig ist, steht in `README.md`. H
 - Ändert sich das Verhalten, `README.md` mitziehen.
 - `mock_server.exe` ist nicht im Git. Der Nutzer startet sie aus dem Projektordner, also nach jeder fertigen Änderung neu bauen.
 
+- Farben: nur Weiß, Grau und Rot, auch beim JSON (`JsonPart.color`). Grün und Blau wollte der Nutzer ausdrücklich nicht.
+
+## Tickets und Git
+
+- Tickets sind GitHub-Issues: `gh issue view <Nr> --json title,body,comments,labels`.
+- Gearbeitet wird auf `dev`, das ist auf GitHub auch der Standard-Branch. `Closes #<Nr>` im Commit schließt ein Ticket daher beim Push.
+- Nur committen und pushen, wenn der Nutzer es sagt. Commit-Nachrichten auf Englisch.
+
 ## Prüfen
 
 Vor dem Abschluss müssen alle drei durchlaufen. Sie sind unabhängig, also parallel starten (Bash, zusammen etwa 20 s):
@@ -21,7 +29,8 @@ wait; tail -n 30 $T/test $T/lint $T/build
 
 - `blood check --all-errors` ist schnell, reicht aber nicht: Manche Fehler (z. B. `view_escapes`) meldeten erst Test oder Build.
 - Einzelner Test: `blood test 'mock_server.<Testname>'`.
-- Bei Änderungen an der Darstellung zusätzlich das echte Fenster ansehen. Abgeschnittener Text und falsche Farben fielen nur im Screenshot auf, nie in Tests.
+- Bei Änderungen an der Darstellung zusätzlich das echte Fenster ansehen. Abgeschnittener Text und falsche Farben fielen nur im Screenshot auf, nie in Tests. Dabei auch Umlaute, Tabs, breite Zeichen (日本) und überlange Zeilen ausprobieren.
+- Zeigt eine Änderung Daten beliebiger Länge an, auch die Last messen (CPU-Zeit des Prozesses vor und nach dem Öffnen), z. B. mit `[1,1,1,…]` aus 15.000 Zahlen als Body.
 
 ## `requests.db` gehört dem Nutzer
 
@@ -36,13 +45,16 @@ wait; tail -n 30 $T/test $T/lint $T/build
 - Der Server fasst die Datenbank nie an. Er schickt Requests über `Control.seen`, `Poll` speichert sie. Er antwortet nach `Control.workspaces`, einer Kopie von `State.workspaces`. Nach jeder Änderung an Workspaces oder Endpoints deshalb `load_workspaces` aufrufen.
 - `on` schließt das Methoden-Dropdown bei jeder Nachricht außer `Poll`.
 
+- Request-Bodys werden nur für die Anzeige eingerückt (`Selected.json`), gespeichert bleiben sie unverändert. Bodys von Responses werden nie umformatiert, denn sie werden genau so gesendet.
+- `json_tokens` lehnt nichts ab, weil auch halb getippter Text eingefärbt wird. Es ist kein Prüfer für gültiges JSON.
+
 ## Oberfläche
 
 - Jede Größe in `view.blood` und `text_area.blood` mit `SCALE` multiplizieren, und jedem Text eine `font` geben, sonst bleibt er klein.
 - `ui.kit.*` hat feste Größen, und die eingebaute Skalierung von `ui` endet bei 1,6. Deshalb die eigenen `button`, `tabs`, `switch`, `field_style` und `draw_method` in `view.blood` verwenden.
 - Textfelder sind ohne `h` in der `FieldSpec` fest 34 pt hoch. Ein Button ohne `bg` bekommt einen dunklen Hintergrund; durchsichtig ist `ui.Color.clear()`.
 - Mehrfarbigen Text kennt `ui` nur als `v.paint_text`. Der muss vor allen Kindern der Gruppe kommen und ist für Screenreader unsichtbar, siehe `paint_code_line` in `text_area.blood`.
-- Lange Texte nicht als ein Element pro Zeile zeichnen: Bei 10.000 Zeilen hing das Fenster. `draw_json` malt alles in ein Element.
+- Lange Texte nicht als ein Element pro Zeile zeichnen: Bei 10.000 Zeilen hing das Fenster. `draw_json` malt alles in ein Element. `draw_text_area` legt noch Elemente pro Zeile an, mit sehr langen Bodys ist es nicht gemessen.
 - `std.bytes.of_str` kopiert den ganzen Text, also nie pro Zeichen aufrufen. `text.byte(i)` kopiert nicht.
 - Der mehrzeilige Editor von `ui` wird von `ui.app` auf dem Desktop nicht angesteuert, daher `TextArea`.
 - `run_window` ersetzt `ui.app.run`, weil die Zwischenablage das Fenster-Handle braucht.

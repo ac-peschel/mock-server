@@ -50,7 +50,7 @@ priv fn draw_controls(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// The requested paths; an open one lists the times of its requests.
+/// The requested paths; an open one lists the methods and times of its requests.
 priv fn draw_list(s: State, mut v: ui.View<Msg>) {
     let st = row_styles(mut v)
     let theme = ui.Theme.dark()
@@ -71,8 +71,9 @@ priv fn draw_list(s: State, mut v: ui.View<Msg>) {
                     v.col("requests", ui.Box { gap: 2.0 * SCALE, style: indent }) { mut v =>
                         for row in g.rows {
                             let id = row.id
-                            v.row_ix(id.to_u64(), ui.Box { align: .Center, h: .Fixed(26.0 * SCALE), style: if id == selected { st.chosen } else { st.plain } }) { mut v =>
+                            v.row_ix(id.to_u64(), ui.Box { gap: 8.0 * SCALE, align: .Center, h: .Fixed(26.0 * SCALE), style: if id == selected { st.chosen } else { st.plain } }) { mut v =>
                                 v.on_click(.Select { id })
+                                v.text_box("method", row.method, .Fixed(66.0 * SCALE), .Hug, st.name)
                                 v.text("time", row.time, time)
                             }
                         }

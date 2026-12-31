@@ -3,7 +3,7 @@
 Kleine Desktop-App in [Blood](https://github.com/anomalyco/blood) (0.0.28), die per Knopfdruck einen HTTP-Server startet und stoppt.
 
 - Jeder Request mit einer Standard-Methode bekommt auf jedem Pfad `200 OK`, solange kein Workspace etwas anderes festlegt. Unbekannte Methoden, fehlerhafte Requests und Bodys über 16 MB lehnt der Server ab, ohne sie zu loggen.
-- Alle Requests landen in `requests.db` (SQLite) in dem Ordner, aus dem die App gestartet wurde. Das Fenster zeigt die angefragten Pfade (ohne Query-String); aufgeklappt stehen darunter die Zeitstempel der einzelnen Requests, und ein Klick darauf zeigt Methode, Status, Header und Body.
+- Alle Requests landen in `requests.db` (SQLite) in dem Ordner, aus dem die App gestartet wurde. Das Fenster zeigt die angefragten Pfade (ohne Query-String); aufgeklappt stehen darunter Methode und Zeitstempel der einzelnen Requests, und ein Klick darauf zeigt auch Status, Header und Body.
 - **Workspaces** fassen alle Requests unter einem Pfad zusammen, z. B. `/ws1` und `/ws1/*`; bei verschachtelten Pfaden gilt der längste. Alles Übrige steht unter „Andere“, auch die Requests gelöschter Workspaces.
 - **Anmeldung** pro Workspace: Basic Auth, Bearer Token oder beides (dann genügt eins davon). Ohne gültige Anmeldung kommt `401`.
 - **Responses** pro Workspace sind feste Antworten für genau einen Pfad, mit Status, Content-Type und Body. Eine Response für eine bestimmte Methode geht vor einer für alle; eine für GET beantwortet auch HEAD.

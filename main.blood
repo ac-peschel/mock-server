@@ -114,6 +114,7 @@ pub struct Group {
 /// A request in the list, with its local time as text.
 pub struct Row {
     id: i64
+    method: str
     time: str
 }
 
@@ -238,7 +239,7 @@ priv fn reload(mut s: State, mut store: Store) needs { std.sys.Fs, std.sys.Clock
 
 priv fn read_rows(workspace: Option<i64>, path: str, limit: u64, mut store: Store) -> Vec<Row> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let rows: Vec<Row> = []
-    for summary in store.newest(workspace, path, limit)? { rows.push(Row { id: summary.id, time: local_time(summary.at) }) }
+    for summary in store.newest(workspace, path, limit)? { rows.push(Row { id: summary.id, method: summary.method.clone(), time: local_time(summary.at) }) }
     rows
 }
 

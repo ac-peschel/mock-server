@@ -15,10 +15,10 @@ pub struct Request {
 }
 
 /// What the list shows of a logged request.
-@derive(Copy)
 pub struct Summary {
     id: i64
     at: std.time.Timestamp
+    method: str
 }
 
 pub struct Store {
@@ -87,9 +87,9 @@ pub fn Store.paths(mut store: Store, workspace: Option<i64>, limit: u64) -> Vec<
 
 /// The newest `limit` requests of `workspace` (`.None`: of no workspace) for `path`, newest first.
 pub fn Store.newest(mut store: Store, workspace: Option<i64>, path: str, limit: u64) -> Vec<Summary> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = store.db.query_params("SELECT id, at_ns FROM requests WHERE workspace_id IS ? AND path = ? ORDER BY id DESC LIMIT ?", [id_or_null(workspace), text(path), .Int(limit.to_i64())])?
+    let rows = store.db.query_params("SELECT id, at_ns, method FROM requests WHERE workspace_id IS ? AND path = ? ORDER BY id DESC LIMIT ?", [id_or_null(workspace), text(path), .Int(limit.to_i64())])?
     let out: Vec<Summary> = []
-    for row in rows.rows { out.push(Summary { id: int_of(row.vals[0]), at: std.time.Timestamp { ns: int_of(row.vals[1]) } }) }
+    for row in rows.rows { out.push(Summary { id: int_of(row.vals[0]), at: std.time.Timestamp { ns: int_of(row.vals[1]) }, method: text_of(row.vals[2]) }) }
     out
 }
 

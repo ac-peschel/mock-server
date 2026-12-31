@@ -181,7 +181,7 @@ priv fn receive(control: Control, target: str, method: str) {
     let _ = control.seen.send(Request { at: std.time.Timestamp { ns: 1 }, method: method.clone(), target: target.clone(), headers: [], body: [], status: 200, workspace: .None })
 }
 
-test "requests are grouped by path, and an open path lists its times" {
+test "requests are grouped by path, and an open path lists its methods and times" {
     provide { std.sys.Host, Pasting("") } {
         let store = Store.in_memory()?
         defer store.close()
@@ -197,6 +197,7 @@ test "requests are grouped by path, and an open path lists its times" {
         assert s.groups[0].rows.is_empty()
         on(mut s, .ToggleGroup { path: "/a" }, mut cmds, control, mut store)
         assert s.groups[0].rows.len() == 3
+        assert s.groups[0].rows[0].method == "POST" && s.groups[0].rows[1].method == "GET"
         assert s.groups[2].rows.is_empty()
         // It stays open and grows as requests come in.
         for _ in 0..201 { receive(control, "/a", "GET") }

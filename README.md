@@ -18,6 +18,18 @@ blood test                         # Tests
 blood build -o mock_server.exe     # Programm bauen
 ```
 
+## Release
+
+Auf GitHub unter **Actions → Release → Run workflow** `patch`, `minor` oder `major` wählen, oder:
+
+```sh
+gh workflow run release.yml -f bump=patch
+```
+
+Der Workflow erhöht `version` in `package.blood`, testet und baut. Erst wenn das klappt, pusht er Commit und Tag `vX.Y.Z` nach `dev` und legt das Release mit `mock_server.exe` und SHA-256-Datei an. Die Blood-Version dafür steht in `package.blood` unter `toolchain`. Die `.exe` braucht Windows x64 und eine CPU mit AVX2.
+
+## Dateien
+
 | Datei | Inhalt |
 | --- | --- |
 | `main.blood` | Zustand des Fensters und was jede Aktion ändert |

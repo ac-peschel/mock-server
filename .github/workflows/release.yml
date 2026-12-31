@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to increase
+        required: true
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # On any other branch the job is skipped.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      EXE: mock_server.exe
+    steps:
+      # The branch rather than the triggering commit, so that a queued release sees the version bump before it.
+      # No credentials on disk: tests and build run without write access, only the last two steps get the token.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
+
+      - name: Check build tools
+        run: |
+          # Prefer the runner's LLVM over any other clang on PATH.
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (Test-Path $llvm) {
+            $env:PATH = "$llvm;$env:PATH"
+            $llvm >> $env:GITHUB_PATH
+          }
+          foreach ($tool in 'clang.exe', 'lld-link.exe') {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+            if (-not $cmd) { throw "$tool not found. Blood needs LLVM 16 or newer on the runner." }
+            Write-Host "${tool}: $($cmd.Source)"
+          }
+          $banner = (& clang.exe --version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "clang --version failed ($LASTEXITCODE)" }
+          if ($banner -notmatch 'clang version (\d+)') { throw "Cannot read the clang version from: $banner" }
+          if ([int]$Matches[1] -lt 16) { throw "clang $($Matches[1]) is too old, Blood needs 16 or newer." }
+          Write-Host $banner
+
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw 'vswhere.exe not found. Visual Studio C++ Build Tools are missing.' }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0) { throw "vswhere failed ($LASTEXITCODE)" }
+          if (-not $vs) { throw 'Visual Studio C++ Build Tools (x64) not found.' }
+          Write-Host "Visual Studio: $vs"
+
+          $sdk = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Lib' -Directory -ErrorAction SilentlyContinue |
+            Where-Object { (Test-Path "$($_.FullName)\um\x64\kernel32.lib") -and (Test-Path "$($_.FullName)\ucrt\x64\ucrt.lib") }
+          if (-not $sdk) { throw 'Windows SDK (x64 libraries) not found.' }
+          Write-Host "Windows SDK: $($sdk.Name -join ', ')"
+
+      - name: Install the pinned Blood version
+        run: |
+          $manifest = Get-Content package.blood -Raw
+          if ($manifest -notmatch '(?m)^ {4}toolchain: "(\d+\.\d+\.\d+)"') { throw 'No toolchain: "X.Y.Z" in package.blood.' }
+          $version = $Matches[1]
+          $installer = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $installer
+          pwsh -File $installer -Version $version -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Installing Blood $version failed ($LASTEXITCODE)" }
+
+          $bin = Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin'
+          $bin >> $env:GITHUB_PATH
+          $banner = & "$bin\blood.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+          if ("$banner" -notlike "blood $version *") { throw "Expected Blood $version, got: $banner" }
+          Write-Host $banner
+
+      - name: Bump version
+        id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          # Four spaces of indentation: the package's own field, not one nested in a dependency.
+          # Everything around the number stays as it is, including line endings.
+          $path = Join-Path $PWD 'package.blood'
+          $text = [IO.File]::ReadAllText($path)
+          $found = [regex]::Matches($text, '(?m)^ {4}version: "((\d+)\.(\d+)\.(\d+))"')
+          if ($found.Count -ne 1) { throw "Expected exactly one package version in package.blood, found $($found.Count)." }
+          $old = $found[0].Groups[1]
+          [int]$major, [int]$minor, [int]$patch = $found[0].Groups[2, 3, 4].Value
+          switch ($env:BUMP) {
+            'major' { $major++; $minor = 0; $patch = 0 }
+            'minor' { $minor++; $patch = 0 }
+            'patch' { $patch++ }
+            default { throw "Unknown bump '$env:BUMP'." }
+          }
+          $new = "$major.$minor.$patch"
+          $text = $text.Remove($old.Index, $old.Length).Insert($old.Index, $new)
+          [IO.File]::WriteAllText($path, $text, [Text.UTF8Encoding]::new($false))
+          Write-Host "$($old.Value) -> $new"
+          "version=$new" >> $env:GITHUB_OUTPUT
+
+      - name: Test
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
+          blood test
+          if ($LASTEXITCODE -ne 0) { throw "blood test failed ($LASTEXITCODE)" }
+
+      # The app opens a window and runs until it is closed, so it is not started here.
+      - name: Build
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          blood build -o $env:EXE
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+          $built = (Get-Item $env:EXE).VersionInfo.ProductVersion
+          if ($built -ne $env:VERSION) { throw "$env:EXE says version '$built', expected '$env:VERSION'." }
+          $hash = (Get-FileHash $env:EXE -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD "$env:EXE.sha256"), "$hash  $env:EXE`n")
+          Write-Host "$hash  $env:EXE"
+
+      - name: Commit, tag and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+          TAG: v${{ steps.bump.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          if ($LASTEXITCODE -ne 0) { throw "git config failed ($LASTEXITCODE)" }
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ($LASTEXITCODE -ne 0) { throw "git config failed ($LASTEXITCODE)" }
+          git commit -m "Release $env:TAG" -- package.blood
+          if ($LASTEXITCODE -ne 0) { throw "git commit failed ($LASTEXITCODE)" }
+          git tag -a $env:TAG -m $env:TAG
+          if ($LASTEXITCODE -ne 0) { throw "git tag failed ($LASTEXITCODE)" }
+          gh auth setup-git
+          if ($LASTEXITCODE -ne 0) { throw "gh auth setup-git failed ($LASTEXITCODE)" }
+          git push --atomic origin "HEAD:refs/heads/$env:BRANCH" "refs/tags/$env:TAG"
+          if ($LASTEXITCODE -ne 0) { throw "git push failed ($LASTEXITCODE). Was something pushed to $env:BRANCH meanwhile, or is it protected?" }
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.bump.outputs.version }}
+        run: |
+          gh release create $env:TAG $env:EXE "$env:EXE.sha256" --verify-tag --title $env:TAG --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE). The tag $env:TAG is already pushed." }

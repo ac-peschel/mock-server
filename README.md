@@ -7,8 +7,9 @@ Kleine Desktop-App in [Blood](https://github.com/anomalyco/blood) (0.0.28), die 
 - **Workspaces** fassen alle Requests unter einem Pfad zusammen, z. B. `/ws1` und `/ws1/*`; bei verschachtelten Pfaden gilt der längste. Alles Übrige steht unter „Andere“, auch die Requests gelöschter Workspaces.
 - **Anmeldung** pro Workspace: Basic Auth, Bearer Token oder beides (dann genügt eins davon). Ohne gültige Anmeldung kommt `401`.
 - **Responses** pro Workspace sind feste Antworten für genau einen Pfad, mit Status, Content-Type und Body. Eine Response für eine bestimmte Methode geht vor einer für alle; eine für GET beantwortet auch HEAD.
+- **CORS** (Schalter neben „Start“, anfangs aus) lässt Webseiten jeder Herkunft im Browser auf den Server zugreifen, auch mit Anmeldung und Cookies. Preflight-Anfragen beantwortet er dann selbst mit `204`, noch vor Anmeldung und Responses; geloggt werden sie trotzdem.
 - JSON in Request- und Response-Bodys wird farbig dargestellt, sobald der Text mit `{` oder `[` beginnt. Request-Bodys werden dabei eingerückt angezeigt, gespeichert bleiben sie unverändert.
-- Änderungen gelten sofort, auch bei laufendem Server. Workspaces liegen ebenfalls in `requests.db`, **Passwörter und Tokens im Klartext**.
+- Änderungen gelten sofort, auch bei laufendem Server. Workspaces und der CORS-Schalter liegen ebenfalls in `requests.db`, **Passwörter und Tokens im Klartext**.
 - Der Server lauscht nur auf `127.0.0.1`.
 
 ```sh

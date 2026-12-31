@@ -2,8 +2,9 @@
 namespace mock_server
 
 /// Answers as the workspace that owns the path says, or with a plain 200 outside of all
-/// workspaces, and passes each request on to `seen`.
-pub layer CatchAll(workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Channel<Request>): http.App needs { std.sys.Clock } {
+/// workspaces, and passes each request on to `seen`. With `cors` on, pages of every origin may
+/// read the answers.
+pub layer CatchAll(workspaces: std.sync.Mutex<Vec<Workspace>>, cors: std.sync.Atomic<bool>, seen: std.sync.Channel<Request>): http.App needs { std.sys.Clock } {
     // No routes: `handle` also gets the requests that match none.
     fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
 
@@ -17,6 +18,7 @@ pub layer CatchAll(workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Ch
                 .None => (.None, http.Response.text(200, "OK\n"))
             }
         }
+        if cors.load(.Acquire) { response = allow_origin(req, move response) }
         let target = req.head.target
         let _ = seen.send(Request {
             at: std.sys.Clock.wall()
@@ -29,6 +31,21 @@ pub layer CatchAll(workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Ch
         })
         response
     }
+}
+
+/// `response` as a browser needs it to show it to the page that sent `req`; unchanged if `req` names no origin.
+/// Replaces the answer to a preflight, which never carries credentials and must not be refused for that.
+priv fn allow_origin(req: http.Request, move response: http.Response) -> http.Response {
+    let .Some(origin) = req.header("Origin") else { return response }
+    let config = http.CorsConfig { allow_origins: [origin], allow_credentials: true }
+    if req.method() is .Options && req.header("Access-Control-Request-Method") is .Some(method) {
+        response = http.Response.no_content()
+        // With credentials `*` doesn't count as a wildcard, so allow just what is asked for.
+        config.allow_methods = method
+        config.allow_headers = req.header("Access-Control-Request-Headers") ?? ""
+    }
+    req.apply_cors(mut response, config)
+    response
 }
 
 priv fn span_bytes(req: http.Request, span: std.bytes.Span) -> Vec<u8> {
@@ -50,8 +67,8 @@ pub fn bind(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.
 }
 
 /// Runs each server sent through `jobs` until it is shut down; returns once `jobs` is closed.
-pub fn run_servers(jobs: std.sync.Channel<http.BoundServer>, workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Channel<Request>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    provide { CatchAll(workspaces, seen), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+pub fn run_servers(jobs: std.sync.Channel<http.BoundServer>, workspaces: std.sync.Mutex<Vec<Workspace>>, cors: std.sync.Atomic<bool>, seen: std.sync.Channel<Request>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { CatchAll(workspaces, cors, seen), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         while true {
             let next = try jobs.recv()
             match move next {

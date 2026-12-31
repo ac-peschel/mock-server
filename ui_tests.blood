@@ -133,6 +133,25 @@ test "a workspace and an endpoint are made, used and deleted through the forms" 
     }
 }
 
+test "the CORS switch reaches the server and is remembered" {
+    provide { std.sys.Host, Pasting("") } {
+        let store = Store.in_memory()?
+        defer store.close()
+        let control = Control.new()
+        defer control.release()
+        let s = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+        assert !store.cors()?
+        for on_now in [true, false] {
+            on(mut s, .ToggleCors, mut cmds, control, mut store)
+            assert s.cors == on_now
+            assert control.cors.load(.Acquire) == on_now
+            assert store.cors()? == on_now
+        }
+        assert s.log_problem == ""
+    }
+}
+
 /// Sends one input to the window, then handles the messages it causes.
 priv fn press(mut w: ui.Scene<Msg>, mut s: State, input: ui.Input, control: Control, mut store: Store) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, Clipboard } {
     let sent = Sent { state: s.clone() }

@@ -86,6 +86,30 @@ test "a file from before workspaces keeps its requests" {
     }
 }
 
+test "a file from before the CORS switch keeps its workspaces" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mock_server")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "requests.db")
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer db.close()
+            for i in 0..3u64 { let _ = db.exec(MIGRATIONS[i])? }
+            let _ = db.exec("INSERT INTO workspaces (name, path, basic, user, password, bearer, token) VALUES ('Eins', '/ws1', 0, '', '', 0, ''); PRAGMA user_version = 3")?
+        }
+        {
+            let store = Store.open(path)?
+            defer store.close()
+            assert !store.cors()?
+            assert store.workspaces()?.len() == 1
+            store.save_cors(true)?
+        }
+        let again = Store.open(path)?
+        defer again.close()
+        assert again.cors()?
+    }
+}
+
 test "workspaces and endpoints are stored, and requests outlive their workspace" {
     provide { std.sys.Host } {
         let store = Store.in_memory()?

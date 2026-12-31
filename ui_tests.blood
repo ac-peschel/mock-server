@@ -41,10 +41,18 @@ test "the text area edits several lines" {
 
 test "long lines wrap without changing the text" {
     let text: str = "x".repeat(150)
-    let lines = lines_of(text)
+    let lines = lines_of(text, 70)
     assert lines.len() == 3
     assert lines[2].end == 150
     assert TextArea.new(text).text() == text
+    // A tab is as wide as four characters, and a Japanese one as two.
+    let tabs = "\tab日本c"
+    let parts = lines_of(tabs, 8)
+    assert parts.len() == 2
+    assert tabs[parts[0].start..parts[0].end] == "\tab日"
+    assert offset_in(tabs, parts[0], 3) == 0
+    assert offset_in(tabs, parts[0], 4) == 1
+    assert offset_in(tabs, parts[0], 6) == 3
 }
 
 test "a workspace and an endpoint are made, used and deleted through the forms" {
@@ -209,4 +217,29 @@ test "requests are grouped by path, and an open path lists its methods and times
         assert s.groups[0].rows.is_empty()
         assert s.log_problem == ""
     }
+}
+
+test "JSON is split into keys, values and punctuation" {
+    let text = "{\"a\\\"b\" : [\"ü\", -1.5e3, true, nul], \"offen\n}"
+    assert looks_like_json(text)
+    let found: Vec<str> = []
+    let parts: Vec<JsonPart> = []
+    for t in json_tokens(text) {
+        found.push(text[t.start..t.end].clone())
+        parts.push(t.part)
+    }
+    assert found == ["{", "\"a\\\"b\"", ":", "[", "\"ü\"", ",", "-1.5e3", ",", "true", ",", "nul", "]", ",", "\"offen", "}"]
+    assert parts == [.Punctuation, .Key, .Punctuation, .Punctuation, .Text, .Punctuation, .Number, .Punctuation, .Word, .Punctuation, .Other, .Punctuation, .Punctuation, .Text, .Punctuation]
+    assert !looks_like_json("a=1&b=2")
+    assert !looks_like_json("")
+    assert json_tokens("\"\\").len() == 1
+}
+
+test "JSON is indented without losing anything" {
+    assert indent_json("{\"a\":[1,{ }, []],\"b\":{\"c\":\"x, [y\"}}") == "{\n  \"a\": [\n    1,\n    {},\n    []\n  ],\n  \"b\": {\n    \"c\": \"x, [y\"\n  }\n}"
+    // Indenting twice changes nothing, and broken input is kept.
+    let broken = indent_json("[1 nul}, \"offen")
+    assert broken == "[\n  1 nul\n},\n\"offen"
+    assert indent_json(broken) == broken
+    assert indent_json("]]") == "]\n]"
 }

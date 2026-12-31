@@ -3,6 +3,8 @@ namespace mock_server
 
 /// How much larger everything is drawn than the sizes in this program say. `ui` itself scales only up to 1.6.
 pub const SCALE: f32 = 2.0
+priv const SIDEBAR_WIDTH: f32 = 180.0
+priv const LIST_WIDTH: f32 = 380.0
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let theme = ui.Theme.dark()
@@ -58,7 +60,7 @@ priv fn draw_list(s: State, mut v: ui.View<Msg>) {
     let time = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0 * SCALE, ui.FACE_TABULAR_MONO) })
     let indent = v.style(ui.Style { pad: ui.Insets { left: 22.0 * SCALE, top: 0.0, right: 0.0, bottom: 0.0 } })
     let selected: i64 = if s.selected is .Some(sel) { sel.id } else { 0 }
-    v.scroll("list", ui.Box { w: .Fixed(380.0 * SCALE), h: .Fill, gap: 2.0 * SCALE, style: panel }) { mut v =>
+    v.scroll("list", ui.Box { w: .Fixed(LIST_WIDTH * SCALE), h: .Fill, gap: 2.0 * SCALE, style: panel }) { mut v =>
         if s.groups.is_empty() { v.text("empty", "Noch keine Requests", st.dim) }
         for g in s.groups {
             v.col(g.path, ui.Box { gap: 2.0 * SCALE }) { mut v =>
@@ -102,7 +104,16 @@ priv fn draw_details(s: State, mut v: ui.View<Msg>) {
                 v.text("headers_label", "Header", dim)
                 v.text_box("headers", printable(r.headers), .Fill, .Hug, mono)
                 v.text("body_label", "Body (${r.body.len()} Bytes)", dim)
-                v.text_box("body", printable(r.body), .Fill, .Hug, mono)
+                if sel.json != "" {
+                    // What the page, the list and, if shown, the workspaces leave over.
+                    let sidebar: f32 = if s.workspaces.is_empty() { 0.0 } else { SIDEBAR_WIDTH + 12.0 }
+                    let width = v.width() - (2.0 * 16.0 + sidebar + LIST_WIDTH + 12.0 + 2.0 * 14.0) * SCALE
+                    draw_json(sel.json, mut v, "json", width)
+                    let note = cut_note(r.body)
+                    if note != "" { v.text("note", note, dim) }
+                } else {
+                    v.text_box("body", printable(r.body), .Fill, .Hug, mono)
+                }
             }
         }
     }
@@ -134,7 +145,7 @@ priv fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
     let st = row_styles(mut v)
     let panel = panel_style(mut v, 6.0, 6.0)
     let shown = if s.page is .NewWorkspace { Option<i64>.Some(0) } else { s.open }
-    v.scroll("workspaces", ui.Box { w: .Fixed(180.0 * SCALE), h: .Fill, gap: 2.0 * SCALE, style: panel }) { mut v =>
+    v.scroll("workspaces", ui.Box { w: .Fixed(SIDEBAR_WIDTH * SCALE), h: .Fill, gap: 2.0 * SCALE, style: panel }) { mut v =>
         for w in s.workspaces {
             let id = w.id
             v.col_ix(id.to_u64(), ui.Box { gap: 2.0 * SCALE, style: if shown == .Some(id) { st.chosen } else { st.plain } }) { mut v =>

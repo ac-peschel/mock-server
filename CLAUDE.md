@@ -41,6 +41,9 @@ wait; tail -n 30 $T/test $T/lint $T/build
 - Jede Größe in `view.blood` und `text_area.blood` mit `SCALE` multiplizieren, und jedem Text eine `font` geben, sonst bleibt er klein.
 - `ui.kit.*` hat feste Größen, und die eingebaute Skalierung von `ui` endet bei 1,6. Deshalb die eigenen `button`, `tabs`, `switch`, `field_style` und `draw_method` in `view.blood` verwenden.
 - Textfelder sind ohne `h` in der `FieldSpec` fest 34 pt hoch. Ein Button ohne `bg` bekommt einen dunklen Hintergrund; durchsichtig ist `ui.Color.clear()`.
+- Mehrfarbigen Text kennt `ui` nur als `v.paint_text`. Der muss vor allen Kindern der Gruppe kommen und ist für Screenreader unsichtbar, siehe `paint_code_line` in `text_area.blood`.
+- Lange Texte nicht als ein Element pro Zeile zeichnen: Bei 10.000 Zeilen hing das Fenster. `draw_json` malt alles in ein Element.
+- `std.bytes.of_str` kopiert den ganzen Text, also nie pro Zeichen aufrufen. `text.byte(i)` kopiert nicht.
 - Der mehrzeilige Editor von `ui` wird von `ui.app` auf dem Desktop nicht angesteuert, daher `TextArea`.
 - `run_window` ersetzt `ui.app.run`, weil die Zwischenablage das Fenster-Handle braucht.
 

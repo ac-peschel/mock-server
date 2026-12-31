@@ -1,0 +1,106 @@
+/// Colours JSON as it is drawn. It never rejects anything, as text is also coloured while it is typed.
+namespace mock_server
+
+@derive(Copy, Eq, Show)
+pub enum JsonPart { Key, Text, Number, Word, Punctuation, Other }
+
+/// A piece of the text from byte `start` to `end`. Only blanks lie between the pieces.
+@derive(Copy)
+pub struct JsonToken { start: u64, end: u64, part: JsonPart }
+
+/// Whether `text` starts like a JSON object or array.
+pub fn looks_like_json(text: str) -> bool {
+    let at = skip_blanks(text, 0)
+    at < text.len() && (text.byte(at) == '{' || text.byte(at) == '[')
+}
+
+pub fn json_tokens(text: str) -> Vec<JsonToken> {
+    let out: Vec<JsonToken> = []
+    let at = skip_blanks(text, 0)
+    while at < text.len() {
+        let start = at
+        let b = text.byte(at)
+        if b == '"' {
+            at = string_end(text, at)
+            let next = skip_blanks(text, at)
+            let is_key = next < text.len() && text.byte(next) == ':'
+            out.push(JsonToken { start, end: at, part: if is_key { .Key } else { .Text } })
+        } else if is_punctuation(b) {
+            at += 1
+            out.push(JsonToken { start, end: at, part: .Punctuation })
+        } else {
+            while at < text.len() && !is_blank(text.byte(at)) && !is_punctuation(text.byte(at)) && text.byte(at) != '"' { at += 1 }
+            let word: str = text[start..at].clone()
+            let part: JsonPart = if word == "true" || word == "false" || word == "null" { .Word }
+                else if b == '-' || (b >= '0' && b <= '9') { .Number }
+                else { .Other }
+            out.push(JsonToken { start, end: at, part })
+        }
+        at = skip_blanks(text, at)
+    }
+    out
+}
+
+/// The colour of `part`: only the white, greys and reds of the rest of the window.
+pub fn JsonPart.color(part: JsonPart) -> ui.Color {
+    let theme = ui.Theme.dark()
+    match part {
+        .Key => ui.Color.from_rgb(0xfb9890u32, 1.0)
+        .Text => theme.text
+        .Number | .Word => theme.muted
+        .Punctuation => theme.subtle
+        // Not JSON, such as a misspelt `true`.
+        .Other => ui.Color.from_rgb(0xef4444u32, 1.0)
+    }
+}
+
+/// Deeper levels are indented no further, so that hostile input can't grow without bounds.
+priv const MAX_INDENT: u64 = 32
+
+/// `text` with each member and element on a line of its own. Changes nothing but the blanks
+/// between the pieces, so text that isn't valid JSON is kept too.
+pub fn indent_json(text: str) -> str {
+    let out: str = ""
+    let depth: u64 = 0
+    // The last byte written, or 0 at the start.
+    let last: u8 = 0
+    for t in json_tokens(text) {
+        let first = text.byte(t.start)
+        let closes = first == '}' || first == ']'
+        if closes && depth > 0 { depth -= 1 }
+        let after_open = last == '{' || last == '['
+        if last == ',' || after_open && !closes || closes && !after_open && last != 0 {
+            out.push("\n")
+            for _ in 0..std.num.min(depth, MAX_INDENT) { out.push("  ") }
+        } else if last == ':' || last != 0 && !after_open && t.part != .Punctuation {
+            out.push(" ")
+        }
+        out.push(text[t.start..t.end])
+        if first == '{' || first == '[' { depth += 1 }
+        // Brackets and commas inside a string don't count.
+        last = if t.part is .Punctuation { first } else { 'a' }
+    }
+    out
+}
+
+/// The end of the string that starts at `at`; one that isn't closed ends with its line.
+priv fn string_end(text: str, start: u64) -> u64 {
+    let at = start + 1
+    while at < text.len() && text.byte(at) != '\n' {
+        if text.byte(at) == '"' { return at + 1 }
+        // Skip what a backslash escapes, but not a line break.
+        let escapes = text.byte(at) == '\\' && at + 1 < text.len() && text.byte(at + 1) < 128 && text.byte(at + 1) != '\n'
+        at += if escapes { 2 } else { 1 }
+    }
+    at
+}
+
+priv fn skip_blanks(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && is_blank(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv fn is_punctuation(b: u8) -> bool { b == '{' || b == '}' || b == '[' || b == ']' || b == ':' || b == ',' }

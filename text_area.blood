@@ -68,7 +68,12 @@ priv fn TextArea.target(a: TextArea, unit: ui.CaretUnit, right: bool) -> u64 {
 
 priv fn step(text: str, at: u64, right: bool) -> u64 {
     if right {
-        if at >= text.len() { at } else { std.text.next_grapheme_bytes(std.bytes.of_str(text), at) }
+        if at >= text.len() { return at }
+        // Between plain ASCII characters there is always a step; only "\r\n" is one character.
+        if text.byte(at) < 128 && text.byte(at) != '\r' && (at + 1 == text.len() || text.byte(at + 1) < 128) { return at + 1 }
+        // Look at a part of the text, as `of_str` copies.
+        let part: str = text[at..text.floor_char_boundary(std.num.min(at + 256, text.len()))].clone()
+        at + std.text.next_grapheme_bytes(std.bytes.of_str(part), 0)
     } else {
         if at == 0 { 0 } else { text.floor_char_boundary(at - 1) }
     }
@@ -81,8 +86,14 @@ priv fn next_is_space(bytes: Vec<u8>, at: u64, right: bool) -> Option<bool> {
     .Some(b == ' ' || b == '\n' || b == '\t')
 }
 
-/// The lines as drawn: split at line breaks and after `COLUMNS` characters.
-priv fn lines_of(text: str) -> Vec<ui.doc.ByteSpan> {
+/// How many columns the character at `at` takes: a tab four, Chinese, Japanese, emoji and the like two.
+priv fn columns_at(text: str, at: u64) -> u64 {
+    let b = text.byte(at)
+    if b == '\t' { 4 } else if b == '\r' { 0 } else if b >= 0xe3 { 2 } else { 1 }
+}
+
+/// The lines as drawn: split at line breaks and before they exceed `width` columns.
+priv fn lines_of(text: str, width: u64) -> Vec<ui.doc.ByteSpan> {
     let out: Vec<ui.doc.ByteSpan> = []
     let start: u64 = 0
     let at: u64 = 0
@@ -94,13 +105,14 @@ priv fn lines_of(text: str) -> Vec<ui.doc.ByteSpan> {
             start = at
             columns = 0
         } else {
-            if columns == COLUMNS {
+            let wide = columns_at(text, at)
+            if columns > 0 && columns + wide > width {
                 out.push(ui.doc.ByteSpan { start, end: at })
                 start = at
                 columns = 0
             }
             at = step(text, at, true)
-            columns += 1
+            columns += wide
         }
     }
     out.push(ui.doc.ByteSpan { start, end: at })
@@ -114,22 +126,26 @@ priv fn line_at(lines: Vec<ui.doc.ByteSpan>, at: u64) -> u64 {
     found
 }
 
-/// The byte offset `column` characters into `line`, or its end if it is shorter.
+/// The byte offset of the character at `column` of `line`, or its end if it is shorter.
 priv fn offset_in(text: str, line: ui.doc.ByteSpan, column: u64) -> u64 {
     let at = line.start
-    for _ in 0..column { if at < line.end { at = step(text, at, true) } }
+    let left = column
+    while at < line.end && left >= columns_at(text, at) {
+        left -= columns_at(text, at)
+        at = step(text, at, true)
+    }
     at
 }
 
 priv fn TextArea.move_line(mut a: TextArea, down: bool, extend: bool) {
     let text = a.text()
-    let lines = lines_of(text)
+    let lines = lines_of(text, COLUMNS)
     let from = line_at(lines, a.selection.caret)
     if !down && from == 0 { a.put_caret(0, extend); return }
     if down && from + 1 == lines.len() { a.put_caret(text.len(), extend); return }
     let column: u64 = 0
     let at = lines[from].start
-    while at < a.selection.caret { at = step(text, at, true); column += 1 }
+    while at < a.selection.caret { column += columns_at(text, at); at = step(text, at, true) }
     a.put_caret(offset_in(text, lines[if down { from + 1 } else { from - 1 }], column), extend)
 }
 
@@ -149,7 +165,7 @@ pub fn TextArea.input(mut a: TextArea, e: ui.InputEvent, advance: f32) needs { C
     match e.kind {
         .Down { .. } | .Move => {
             let text = a.text()
-            let lines = lines_of(text)
+            let lines = lines_of(text, COLUMNS)
             let row = std.num.max(e.y - PADDING, 0.0) / LINE_HEIGHT
             let line = lines[std.num.min(row.to_u64(), lines.len() - 1)]
             let column = (std.num.max(e.x - PADDING, 0.0) / advance + 0.5).to_u64()
@@ -205,23 +221,67 @@ priv fn TextArea.copy_selected(a: TextArea) needs { Clipboard } {
 priv fn shown(text: str, start: u64, end: u64) -> str {
     if end <= start { return "" }
     let part: str = text[start..end].clone()
-    part.replace("\t", "    ")
+    part.replace("\t", "    ").replace("\r", "")
 }
 
-/// Draws `a`; `send` turns an input and the width of one character into a message.
+priv fn code_font() -> ui.Font { ui.Font.sized(12.0 * SCALE, ui.FACE_MONO) }
+
+/// The width of one character in `code_font`, averaged as a single one may be rounded.
+priv fn code_advance(mut v: ui.View<Msg>) -> f32 { v.measure_text("0000000000000000000000000000000000000000000000000000000000000000", code_font()) / 64.0 }
+
+/// How wide `text` is drawn. Measures only what isn't ASCII.
+priv fn code_width(mut v: ui.View<Msg>, text: str, advance: f32) -> f32 {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return v.measure_text(text, code_font()) } }
+    text.len().to_f32() * advance
+}
+
+/// Paints `line` of `text` in colour, `y` below the top of the open group. `next` is the first
+/// token that may be on the line, and moves on to the first one that may be on the line after it.
+priv fn paint_code_line(text: str, line: ui.doc.ByteSpan, y: f32, tokens: Vec<JsonToken>, mut next: u64, advance: f32, mut v: ui.View<Msg>) {
+    while next < tokens.len() && tokens[next].start < line.end {
+        let t = tokens[next]
+        let start = std.num.max(t.start, line.start)
+        let part = shown(text, start, std.num.min(t.end, line.end))
+        let x = code_width(mut v, shown(text, line.start, start), advance)
+        let w = code_width(mut v, part, advance) + advance
+        let _ = v.paint_text(part, ui.PaintText { at: ui.Rect.new(x, y, w, LINE_HEIGHT), color: t.part.color(), font: code_font() })
+        if t.end > line.end { break }
+        next += 1
+    }
+}
+
+/// Draws JSON in colour, wrapped to `width`. All lines are painted on one node, as thousands of
+/// nodes would make the window hang.
+pub fn draw_json(text: str, mut v: ui.View<Msg>, key: str, width: f32) {
+    let advance = code_advance(mut v)
+    let columns = std.num.max((width / std.num.max(advance, 1.0)).to_u64(), 10)
+    let lines = lines_of(text, columns)
+    let tokens = json_tokens(text)
+    let next: u64 = 0
+    let height = lines.len().to_f32() * LINE_HEIGHT
+    v.stack(key, ui.Box { h: .Fixed(height) }) { mut v =>
+        for i in 0..lines.len() { paint_code_line(text, lines[i], i.to_f32() * LINE_HEIGHT, tokens, mut next, advance, mut v) }
+        // Screen readers don't see painted text, so the plain text is there too, without ink.
+        let unseen = v.style(ui.Style { color: .Some(ui.Color.clear()), font: code_font(), skip_text_measure: true })
+        v.text_box("text", text, .Fixed(width), .Fixed(height), unseen)
+    }
+}
+
+/// Draws `a`, in colour if it holds JSON; `send` turns an input and the width of one character into a message.
 pub fn draw_text_area(a: TextArea, mut v: ui.View<Msg>, key: str, send: |move ui.InputEvent, f32| -> Msg) {
     let theme = ui.Theme.dark()
-    let font = ui.Font.sized(12.0 * SCALE, ui.FACE_MONO)
-    let advance = v.measure_text("0", font)
+    let advance = code_advance(mut v)
     let frame = v.style(ui.Style {
         pad: ui.Insets.xy(PADDING, PADDING), radius: 6.0 * SCALE, bg: .Some(theme.bg)
         border_w: SCALE, border: .Some(if a.focused { theme.subtle } else { theme.border })
     })
-    let ink = v.style(ui.Style { color: .Some(theme.text), font })
     let caret = v.style(ui.Style { bg: .Some(theme.text) })
-    let marked = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.25)) })
+    let marked = ui.Color.over_srgb(theme.bg, theme.text, 0.25)
     let text = a.text()
-    let lines = lines_of(text)
+    let lines = lines_of(text, COLUMNS)
+    let tokens = if looks_like_json(text) { json_tokens(text) } else { [] }
+    let next: u64 = 0
+    let ink = v.style(ui.Style { color: .Some(if tokens.is_empty() { theme.text } else { ui.Color.clear() }), font: code_font() })
     let caret_line = line_at(lines, a.selection.caret)
     let width = COLUMNS.to_f32() * advance + 2.0 * PADDING + 4.0 * SCALE
     v.col(key, ui.Box { w: .Fixed(width), min_h: 10.0 * LINE_HEIGHT, style: frame }) { mut v =>
@@ -231,15 +291,16 @@ pub fn draw_text_area(a: TextArea, mut v: ui.View<Msg>, key: str, send: |move ui
                 let from = std.num.max(a.selection.start(), line.start)
                 let to = std.num.min(a.selection.end(), line.end)
                 if from < to {
-                    v.row("marked", ui.Box.fill()) { mut v =>
-                        v.spacer("before", .Fixed(v.measure_text(shown(text, line.start, from), font)), .Fill)
-                        v.rect("range", ui.Box { w: .Fixed(v.measure_text(shown(text, from, to), font)), h: .Fill, style: marked })
-                    }
+                    let x = code_width(mut v, shown(text, line.start, from), advance)
+                    let w = code_width(mut v, shown(text, from, to), advance)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, w, LINE_HEIGHT), fill: marked })
                 }
+                paint_code_line(text, line, 0.0, tokens, mut next, advance, mut v)
+                // Without ink where it is painted; screen readers see only this.
                 v.text_box("text", shown(text, line.start, line.end), .Fill, .Fill, ink)
                 if a.focused && i == caret_line {
                     v.row("caret", ui.Box.fill()) { mut v =>
-                        v.spacer("before", .Fixed(v.measure_text(shown(text, line.start, a.selection.caret), font)), .Fill)
+                        v.spacer("before", .Fixed(code_width(mut v, shown(text, line.start, a.selection.caret), advance)), .Fill)
                         v.rect("bar", ui.Box { w: .Fixed(1.5 * SCALE), h: .Fill, style: caret })
                     }
                 }

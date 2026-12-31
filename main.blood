@@ -122,6 +122,8 @@ pub struct Selected {
     id: i64
     time: str
     request: Request
+    /// The body as indented JSON, or "" if it isn't JSON.
+    json: str
 }
 
 pub fn State.new() -> State {
@@ -251,14 +253,25 @@ priv fn local_time(at: std.time.Timestamp) -> str needs { std.sys.Clock } {
     full[0..full.len() - 6].clone()
 }
 
-/// `bytes` for the details: text, or hex if they hold control characters, cut off after `SHOWN_BYTES`.
-/// In text, bytes that aren't UTF-8 show as `�`.
+/// `bytes` for the details: `readable` with its `cut_note`.
 pub fn printable(bytes: [u8]) -> str {
     if bytes.len() == 0 { return "(leer)" }
-    let shown = bytes[0..std.num.min(bytes.len(), SHOWN_BYTES)]
-    let text = if is_binary(shown) { std.enc.hex_str(shown) } else { std.text.from_utf8_lossy(shown) }
-    if shown.len() < bytes.len() { text.push("\n… (${bytes.len()} Bytes insgesamt)") }
+    let text = readable(bytes)
+    let note = cut_note(bytes)
+    if note != "" { text.push("\n$note") }
     text
+}
+
+/// The first `SHOWN_BYTES` as text, or as hex if they hold control characters.
+/// In text, bytes that aren't UTF-8 show as `�`.
+priv fn readable(bytes: [u8]) -> str {
+    let shown = bytes[0..std.num.min(bytes.len(), SHOWN_BYTES)]
+    if is_binary(shown) { std.enc.hex_str(shown) } else { std.text.from_utf8_lossy(shown) }
+}
+
+/// Says that `readable` leaves some of `bytes` out, or "".
+priv fn cut_note(bytes: [u8]) -> str {
+    if bytes.len() > SHOWN_BYTES { "… (${bytes.len()} Bytes insgesamt)" } else { "" }
 }
 
 priv fn is_binary(bytes: [u8]) -> bool {
@@ -383,7 +396,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control,
             .Select { id } => {
                 if store.find(id)? is .Some(request) {
                     let time = local_time(request.at)
-                    s.selected = .Some(Selected { id, time, request })
+                    let body = readable(request.body)
+                    let json = if looks_like_json(body) { indent_json(body) } else { "" }
+                    s.selected = .Some(Selected { id, time, request, json })
                 }
             }
             .ToggleGroup { path } => {

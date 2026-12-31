@@ -105,8 +105,10 @@ test "the button starts, stops and restarts a real server" {
                 assert !is_answering(port)
 
                 // Everything received is listed by the time the server has stopped.
-                assert s.rows.len() == round
-                assert s.rows[0].summary.target == "/health"
+                assert s.groups.len() == 1
+                assert s.groups[0].path == "/health"
+                if round == 1 { on(mut s, .ToggleGroup { path: "/health" }, mut cmds, control, mut store) }
+                assert s.groups[0].rows.len() == round
             }
             std.sync.Channel.close(control.jobs)
             worker.join_ok()
@@ -153,7 +155,7 @@ test "the log survives reopening and lists the newest first" {
         let path = std.path.join(dir.path(), "requests.db")
         let requests: Vec<Request> = []
         for i in 0..3u64 {
-            requests.push(Request { at: std.time.Timestamp { ns: i.to_i64() }, method: "PUT", target: "/$i", headers: std.bytes.of_str("A: ä\r\n"), body: [0, 255, 10], status: 200, workspace: .None })
+            requests.push(Request { at: std.time.Timestamp { ns: i.to_i64() }, method: "PUT", target: "/a?$i", headers: std.bytes.of_str("A: ä\r\n"), body: [0, 255, 10], status: 200, workspace: .None })
         }
         {
             let store = Store.open(path)?
@@ -163,12 +165,13 @@ test "the log survives reopening and lists the newest first" {
 
         let again = Store.open(path)?
         defer again.close()
-        let newest = again.newest(.None, 2)?
+        let newest = again.newest(.None, "/a", 2)?
         assert newest.len() == 2
-        assert newest[0].target == "/2"
-        assert newest[1].target == "/1"
+        assert newest[0].at.ns == 2
+        assert newest[1].at.ns == 1
         let .Some(found) = again.find(newest[0].id)? else { assert false; return }
         assert found.at.ns == 2
+        assert found.target == "/a?2"
         assert found.method == "PUT"
         assert printable(found.headers) == "A: ä\r\n"
         assert found.body == [0, 255, 10]

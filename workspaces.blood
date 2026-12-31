@@ -79,18 +79,21 @@ priv fn try_find(text: str, part: str) -> Option<u64> {
     match (try text.find(part)) { .Ok(at) => .Some(at), .Err(_) => .None }
 }
 
-/// The endpoint for `method` and `path`; one for that very method wins over one for all.
+/// The endpoint for `method` and `path`. One for that very method wins, then for HEAD one for GET
+/// (the server leaves out the body), then one for all methods.
 priv fn Workspace.endpoint_at(w: Workspace, method: str, path: str) -> Option<u64> {
     let .Some(below) = path_below(path, w.path) else { return .None }
+    let get: Option<u64> = .None
     let any: Option<u64> = .None
     for i in 0..w.endpoints.len() {
         let e = w.endpoints[i]
         if e.path == below {
             if e.method == method { return .Some(i) }
+            if method == "HEAD" && e.method == "GET" { get = .Some(i) }
             if e.method == "" { any = .Some(i) }
         }
     }
-    any
+    if get is .Some(_) { get } else { any }
 }
 
 /// What `w` answers: 401 without access, else the matching endpoint, else a plain 200.

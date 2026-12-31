@@ -4,8 +4,8 @@ namespace mock_server
 
 /// Characters per line before it wraps.
 priv const COLUMNS: u64 = 70
-priv const LINE_HEIGHT: f32 = 17.0
-priv const PADDING: f32 = 8.0
+priv const LINE_HEIGHT: f32 = 17.0 * SCALE
+priv const PADDING: f32 = 8.0 * SCALE
 
 pub struct TextArea {
     doc: ui.doc.Document
@@ -211,11 +211,11 @@ priv fn shown(text: str, start: u64, end: u64) -> str {
 /// Draws `a`; `send` turns an input and the width of one character into a message.
 pub fn draw_text_area(a: TextArea, mut v: ui.View<Msg>, key: str, send: |move ui.InputEvent, f32| -> Msg) {
     let theme = ui.Theme.dark()
-    let font = ui.Font.sized(12.0, ui.FACE_MONO)
+    let font = ui.Font.sized(12.0 * SCALE, ui.FACE_MONO)
     let advance = v.measure_text("0", font)
     let frame = v.style(ui.Style {
-        pad: ui.Insets.xy(PADDING, PADDING), radius: 6.0, bg: .Some(theme.bg)
-        border_w: 1.0, border: .Some(if a.focused { theme.subtle } else { theme.border })
+        pad: ui.Insets.xy(PADDING, PADDING), radius: 6.0 * SCALE, bg: .Some(theme.bg)
+        border_w: SCALE, border: .Some(if a.focused { theme.subtle } else { theme.border })
     })
     let ink = v.style(ui.Style { color: .Some(theme.text), font })
     let caret = v.style(ui.Style { bg: .Some(theme.text) })
@@ -223,7 +223,7 @@ pub fn draw_text_area(a: TextArea, mut v: ui.View<Msg>, key: str, send: |move ui
     let text = a.text()
     let lines = lines_of(text)
     let caret_line = line_at(lines, a.selection.caret)
-    let width = COLUMNS.to_f32() * advance + 2.0 * PADDING + 4.0
+    let width = COLUMNS.to_f32() * advance + 2.0 * PADDING + 4.0 * SCALE
     v.col(key, ui.Box { w: .Fixed(width), min_h: 10.0 * LINE_HEIGHT, style: frame }) { mut v =>
         for i in 0..lines.len() {
             let line = lines[i]
@@ -240,7 +240,7 @@ pub fn draw_text_area(a: TextArea, mut v: ui.View<Msg>, key: str, send: |move ui
                 if a.focused && i == caret_line {
                     v.row("caret", ui.Box.fill()) { mut v =>
                         v.spacer("before", .Fixed(v.measure_text(shown(text, line.start, a.selection.caret), font)), .Fill)
-                        v.rect("bar", ui.Box { w: .Fixed(1.5), h: .Fill, style: caret })
+                        v.rect("bar", ui.Box { w: .Fixed(1.5 * SCALE), h: .Fill, style: caret })
                     }
                 }
             }

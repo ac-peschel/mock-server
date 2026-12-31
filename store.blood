@@ -15,12 +15,10 @@ pub struct Request {
 }
 
 /// What the list shows of a logged request.
+@derive(Copy)
 pub struct Summary {
     id: i64
     at: std.time.Timestamp
-    method: str
-    target: str
-    status: u16
 }
 
 pub struct Store {
@@ -28,9 +26,11 @@ pub struct Store {
 }
 
 /// Step `i` brings a file from `PRAGMA user_version` `i` to `i + 1`. Only ever add steps.
-priv const MIGRATIONS: [str; 2] = [
+priv const MIGRATIONS: [str; 3] = [
     "CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, headers BLOB NOT NULL, body BLOB NOT NULL)",
     "ALTER TABLE requests ADD COLUMN status INTEGER NOT NULL DEFAULT 0; ALTER TABLE requests ADD COLUMN workspace_id INTEGER; CREATE INDEX requests_by_workspace ON requests (workspace_id, id); CREATE TABLE workspaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, basic INTEGER NOT NULL, user TEXT NOT NULL, password TEXT NOT NULL, bearer INTEGER NOT NULL, token TEXT NOT NULL); CREATE TABLE endpoints (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL, content_type TEXT NOT NULL, body TEXT NOT NULL, UNIQUE (workspace_id, method, path))",
+    // `path` is `path_of(target)`, for grouping.
+    "ALTER TABLE requests ADD COLUMN path TEXT NOT NULL DEFAULT ''; UPDATE requests SET path = CASE WHEN instr(target, '?') > 0 THEN substr(target, 1, instr(target, '?') - 1) ELSE target END; DROP INDEX requests_by_workspace; CREATE INDEX requests_by_path ON requests (workspace_id, path, id)",
 ]
 
 priv fn Store.with_schema(move db: bsqlite.Database) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -63,30 +63,33 @@ pub fn Store.close(move store: Store) needs { std.sys.Fs } {
 pub fn Store.add(mut store: Store, requests: Vec<Request>) needs { std.sys.Fs } fails { bsqlite.Error } {
     store.db.transaction { mut db =>
         for r in requests {
-            let _ = db.exec_params("INSERT INTO requests (at_ns, method, target, headers, body, status, workspace_id) VALUES (?, ?, ?, ?, ?, ?, (SELECT id FROM workspaces WHERE id = ?))", [
-                .Int(r.at.ns), .Text(std.bytes.of_str(r.method)), .Text(std.bytes.of_str(r.target)), .Blob(r.headers.clone()), .Blob(r.body.clone()),
+            let _ = db.exec_params("INSERT INTO requests (at_ns, method, target, path, headers, body, status, workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT id FROM workspaces WHERE id = ?))", [
+                .Int(r.at.ns), text(r.method), text(r.target), text(path_of(r.target)), .Blob(r.headers.clone()), .Blob(r.body.clone()),
                 // The workspace may have been deleted since the request came in.
-                .Int(r.status.to_i64()), if r.workspace is .Some(id) { .Int(id) } else { .Null },
+                .Int(r.status.to_i64()), id_or_null(r.workspace),
             ])?
         }
     }?
 }
 
-/// The newest `limit` requests of `workspace` (`.None`: those of no workspace), newest first.
-pub fn Store.newest(mut store: Store, workspace: Option<i64>, limit: u64) -> Vec<Summary> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = store.db.query_params("SELECT id, at_ns, method, target, status FROM requests WHERE workspace_id IS ? ORDER BY id DESC LIMIT ?", [
-        if workspace is .Some(id) { .Int(id) } else { .Null }, .Int(limit.to_i64()),
-    ])?
+/// `target` without its query.
+priv fn path_of(target: str) -> str {
+    match (try target.find("?")) { .Ok(at) => target[0..at].clone(), .Err(_) => target.clone() }
+}
+
+/// The first `limit` different paths requested in `workspace` (`.None`: in no workspace), sorted.
+pub fn Store.paths(mut store: Store, workspace: Option<i64>, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params("SELECT DISTINCT path FROM requests WHERE workspace_id IS ? ORDER BY path LIMIT ?", [id_or_null(workspace), .Int(limit.to_i64())])?
+    let out: Vec<str> = []
+    for row in rows.rows { out.push(text_of(row.vals[0])) }
+    out
+}
+
+/// The newest `limit` requests of `workspace` (`.None`: of no workspace) for `path`, newest first.
+pub fn Store.newest(mut store: Store, workspace: Option<i64>, path: str, limit: u64) -> Vec<Summary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params("SELECT id, at_ns FROM requests WHERE workspace_id IS ? AND path = ? ORDER BY id DESC LIMIT ?", [id_or_null(workspace), text(path), .Int(limit.to_i64())])?
     let out: Vec<Summary> = []
-    for row in rows.rows {
-        out.push(Summary {
-            id: int_of(row.vals[0])
-            at: std.time.Timestamp { ns: int_of(row.vals[1]) }
-            method: text_of(row.vals[2])
-            target: text_of(row.vals[3])
-            status: int_of(row.vals[4]).to_u16()
-        })
-    }
+    for row in rows.rows { out.push(Summary { id: int_of(row.vals[0]), at: std.time.Timestamp { ns: int_of(row.vals[1]) } }) }
     out
 }
 
@@ -175,6 +178,8 @@ pub fn Store.delete_endpoint(mut store: Store, id: i64) needs { std.sys.Fs } fai
 }
 
 priv fn text(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+
+priv fn id_or_null(id: Option<i64>) -> bsqlite.OwnedVal { if id is .Some(i) { .Int(i) } else { .Null } }
 
 priv fn flag(on: bool) -> bsqlite.OwnedVal { .Int(if on { 1 } else { 0 }) }
 

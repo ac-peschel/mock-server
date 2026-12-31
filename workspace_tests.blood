@@ -52,6 +52,8 @@ test "a workspace answers with its endpoints, and 401 comes first" {
     assert get.content_type == "application/json"
     assert get.body is .Text(t) && t == "[]"
     assert w.reply("POST", "/ws1/users", .None).status == 418
+    assert w.reply("HEAD", "/ws1/users", .None).status == 200
+    assert w.reply("OPTIONS", "/ws1/users", .None).status == 418
     assert w.reply("GET", "/ws1", .None).status == 202
     assert w.reply("GET", "/ws1/users/1", .None).status == 200
     w.bearer = true
@@ -69,15 +71,17 @@ test "a file from before workspaces keeps its requests" {
         {
             let db = bsqlite.Database.open_rw(path)?
             defer db.close()
-            let _ = db.exec("CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, headers BLOB NOT NULL, body BLOB NOT NULL); INSERT INTO requests (at_ns, method, target, headers, body) VALUES (5, 'GET', '/old', x'', x'')")?
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, headers BLOB NOT NULL, body BLOB NOT NULL); INSERT INTO requests (at_ns, method, target, headers, body) VALUES (5, 'GET', '/old?x', x'', x''), (6, 'GET', '/old', x'', x'')")?
         }
         for _ in 0..2 {
             let store = Store.open(path)?
             defer store.close()
-            let rows = store.newest(.None, 10)?
-            assert rows.len() == 1
-            assert rows[0].target == "/old"
-            assert rows[0].status == 0
+            let rows = store.newest(.None, "/old", 10)?
+            assert rows.len() == 2
+            assert store.paths(.None, 10)?.len() == 1
+            let .Some(old) = store.find(rows[1].id)? else { assert false; return }
+            assert old.target == "/old?x"
+            assert old.status == 0
         }
     }
 }
@@ -98,12 +102,12 @@ test "workspaces and endpoints are stored, and requests outlive their workspace"
 
         let r = Request { at: std.time.Timestamp { ns: 1 }, method: "GET", target: "/ws1/a", headers: [], body: [], status: 201, workspace: .Some(id) }
         store.add([r.clone()])?
-        assert store.newest(.Some(id), 9)?.len() == 1
-        assert store.newest(.None, 9)?.len() == 0
+        assert store.newest(.Some(id), "/ws1/a", 9)?.len() == 1
+        assert store.newest(.None, "/ws1/a", 9)?.len() == 0
         store.delete_workspace(id)?
         assert store.workspaces()?.len() == 0
         // Also one that came in just before the workspace was deleted.
         store.add([r])?
-        assert store.newest(.None, 9)?.len() == 2
+        assert store.newest(.None, "/ws1/a", 9)?.len() == 2
     }
 }

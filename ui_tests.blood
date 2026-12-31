@@ -86,7 +86,11 @@ test "a workspace and an endpoint are made, used and deleted through the forms" 
         assert s.form_problem == ""
 
         on(mut s, .OpenEndpoint { id: 0 }, mut cmds, control, mut store)
+        on(mut s, .ToggleMethods, mut cmds, control, mut store)
+        on(mut s, .Poll, mut cmds, control, mut store)
+        assert s.methods_open
         on(mut s, .PickMethod { method: "GET" }, mut cmds, control, mut store)
+        assert !s.methods_open
         on(mut s, .Edit { field: .EndpointPath, value: "/a" }, mut cmds, control, mut store)
         on(mut s, .Edit { field: .EndpointStatus, value: "199" }, mut cmds, control, mut store)
         on(mut s, .BodyInput { event: typed("hallo"), advance: 7.0 }, mut cmds, control, mut store)
@@ -150,11 +154,11 @@ test "every page draws, and the body takes typed text" {
         let cmds = ui.Cmds.new<Msg>()
         load_workspaces(mut s, control, mut store)?
         let shell = ui.FakeShell {}
-        let w = ui.Scene.open<Msg>(256, 1200.0, 720.0)
+        let w = ui.Scene.open<Msg>(256, 1200.0 * SCALE, 660.0 * SCALE)
         defer w.close()
         let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-        let request = store.newest(.Some(id), 1)?[0].id
-        let messages: Vec<Msg> = [Msg.OpenWorkspace { id: .Some(id) }, Msg.Select { id: request }, Msg.NewWorkspace, Msg.ShowPage { page: .Settings }, Msg.ShowPage { page: .Endpoints }, Msg.OpenEndpoint { id: store.workspaces()?[0].endpoints[0].id }]
+        let request = store.newest(.Some(id), "/ws1/a", 1)?[0].id
+        let messages: Vec<Msg> = [Msg.OpenWorkspace { id: .Some(id) }, Msg.ToggleGroup { path: "/ws1/a" }, Msg.Select { id: request }, Msg.NewWorkspace, Msg.ShowPage { page: .Settings }, Msg.ShowPage { page: .Endpoints }, Msg.OpenEndpoint { id: store.workspaces()?[0].endpoints[0].id }, Msg.ToggleMethods, Msg.ToggleMethods]
         for msg in move messages {
             on(mut s, move msg, mut cmds, control, mut store)
             w.invalidate()
@@ -168,6 +172,40 @@ test "every page draws, and the body takes typed text" {
         assert s.form.body.focused
         press(mut w, mut s, .Commit { text: "neu " }, control, mut store)
         assert s.form.body.text() == "neu alt"
+        assert s.log_problem == ""
+    }
+}
+
+/// Hands the window a request as the server does.
+priv fn receive(control: Control, target: str, method: str) {
+    let _ = control.seen.send(Request { at: std.time.Timestamp { ns: 1 }, method: method.clone(), target: target.clone(), headers: [], body: [], status: 200, workspace: .None })
+}
+
+test "requests are grouped by path, and an open path lists its times" {
+    provide { std.sys.Host, Pasting("") } {
+        let store = Store.in_memory()?
+        defer store.close()
+        let control = Control.new()
+        defer control.release()
+        let s = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+        for target in ["/b", "/a?x=1", "/a?x=2", "/a/"] { receive(control, target, "GET") }
+        receive(control, "/a", "POST")
+        on(mut s, .Poll, mut cmds, control, mut store)
+        assert s.groups.len() == 3
+        assert s.groups[0].path == "/a" && s.groups[1].path == "/a/" && s.groups[2].path == "/b"
+        assert s.groups[0].rows.is_empty()
+        on(mut s, .ToggleGroup { path: "/a" }, mut cmds, control, mut store)
+        assert s.groups[0].rows.len() == 3
+        assert s.groups[2].rows.is_empty()
+        // It stays open and grows as requests come in.
+        for _ in 0..201 { receive(control, "/a", "GET") }
+        on(mut s, .Poll, mut cmds, control, mut store)
+        assert s.groups[0].rows.len() == 200
+        on(mut s, .ShowOlder { path: "/a" }, mut cmds, control, mut store)
+        assert s.groups[0].rows.len() == 204
+        on(mut s, .ToggleGroup { path: "/a" }, mut cmds, control, mut store)
+        assert s.groups[0].rows.is_empty()
         assert s.log_problem == ""
     }
 }

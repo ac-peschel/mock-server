@@ -4,7 +4,7 @@ namespace mock_server
 priv const DEFAULT_PORT: str = "8080"
 /// In the folder the program is started from.
 priv const LOG_PATH: str = "requests.db"
-/// How many requests the list shows at first, and how many more each "Ältere anzeigen" adds.
+/// How many paths, and requests of an open path, the list shows at first and adds with each press on "more".
 priv const LIST_STEP: u64 = 200
 /// The most bytes of headers or body the details draw; the log keeps all of them.
 priv const SHOWN_BYTES: u64 = 20_000
@@ -21,7 +21,10 @@ pub enum Msg {
     PortEdited { change: ui.FieldChange }
     Toggle
     Select { id: i64 }
-    ShowOlder
+    /// Shows or hides the requests of a path.
+    ToggleGroup { path: str }
+    ShowOlder { path: str }
+    ShowMorePaths
     /// Opens a workspace, or "Andere" with `.None`.
     OpenWorkspace { id: Option<i64> }
     NewWorkspace
@@ -33,6 +36,8 @@ pub enum Msg {
     DeleteWorkspace
     /// Opens an endpoint of the workspace in the form, or a new one with 0.
     OpenEndpoint { id: i64 }
+    /// Opens or closes the list of methods.
+    ToggleMethods
     PickMethod { method: str }
     BodyInput { event: ui.InputEvent, advance: f32 }
     SaveEndpoint
@@ -73,7 +78,9 @@ priv fn EndpointForm.of(e: Endpoint) -> EndpointForm {
 pub struct State {
     port: ui.TextField
     status: Status = .Stopped
-    rows: Vec<Row> = []
+    /// The requested paths of the open workspace.
+    groups: Vec<Group> = []
+    /// How many of them to show at most.
     limit: u64 = LIST_STEP
     selected: Option<Selected> = .None
     /// A problem with the file, or "".
@@ -87,15 +94,26 @@ pub struct State {
     /// The endpoint as typed, while `form_open`.
     form: EndpointForm
     form_open: bool = false
+    /// Whether the list of methods is open; every other input closes it.
+    methods_open: bool = false
     /// Why the form can't be saved, or "".
     form_problem: str = ""
     /// Whether the next press on delete goes through.
     confirm_delete: bool = false
 }
 
+/// All requests for one path.
+pub struct Group {
+    path: str
+    open: bool = false
+    /// The newest requests, at most `limit`; empty unless `open`.
+    rows: Vec<Row> = []
+    limit: u64 = LIST_STEP
+}
+
 /// A request in the list, with its local time as text.
 pub struct Row {
-    summary: Summary
+    id: i64
     time: str
 }
 
@@ -201,14 +219,27 @@ priv fn store_seen(control: Control, mut store: Store) -> bool needs { std.sys.F
     true
 }
 
-/// Reads the requests of the open workspace again.
+/// Reads the paths of the open workspace again, and the requests of those that are open.
 priv fn reload(mut s: State, mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows: Vec<Row> = []
-    for summary in move store.newest(s.open, s.limit)? {
-        let time = local_time(summary.at)
-        rows.push(Row { summary, time })
+    let groups: Vec<Group> = []
+    for path in move store.paths(s.open, s.limit)? {
+        let group = Group { path }
+        for old in s.groups {
+            if old.open && old.path == group.path {
+                group.open = true
+                group.limit = old.limit
+            }
+        }
+        if group.open { group.rows = read_rows(s.open, group.path, group.limit, mut store)? }
+        groups.push(move group)
     }
-    s.rows = move rows
+    s.groups = move groups
+}
+
+priv fn read_rows(workspace: Option<i64>, path: str, limit: u64, mut store: Store) -> Vec<Row> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows: Vec<Row> = []
+    for summary in store.newest(workspace, path, limit)? { rows.push(Row { id: summary.id, time: local_time(summary.at) }) }
+    rows
 }
 
 /// `at` as local date and time with milliseconds, in UTC if the time zone is unknown.
@@ -262,6 +293,7 @@ priv fn open_workspace(mut s: State, id: Option<i64>, mut store: Store) needs { 
     s.open = id
     s.selected = .None
     s.limit = LIST_STEP
+    s.groups = []
     show_page(mut s, .Requests)
     reload(mut s, mut store)?
 }
@@ -325,14 +357,16 @@ priv fn save_endpoint(mut s: State, control: Control, mut store: Store) needs { 
             load_workspaces(mut s, control, mut store)?
             show_page(mut s, .Endpoints)
         }
-        .Err(.Constraint) => s.form_problem = "Für diese Methode und ${e.path} gibt es schon einen Endpunkt."
+        .Err(.Constraint) => s.form_problem = "Für diese Methode und ${e.path} gibt es schon eine Response."
         .Err(err) => fail err
     }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control, mut store: Store) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, Clipboard } {
+    s.methods_open = if msg is .Poll { s.methods_open } else { msg is .ToggleMethods && !s.methods_open }
     try {
         match move msg {
+            .ToggleMethods => {}
             .PortEdited { change } => if !s.status.is_active() { let _ = s.port.apply_change(change) }
             .Toggle => match s.status {
                 .Running { .. } => {
@@ -351,7 +385,20 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control,
                     s.selected = .Some(Selected { id, time, request })
                 }
             }
-            .ShowOlder => {
+            .ToggleGroup { path } => {
+                for g in mut s.groups {
+                    if g.path == path {
+                        g.open = !g.open
+                        g.limit = LIST_STEP
+                    }
+                }
+                reload(mut s, mut store)?
+            }
+            .ShowOlder { path } => {
+                for g in mut s.groups { if g.path == path { g.limit += LIST_STEP } }
+                reload(mut s, mut store)?
+            }
+            .ShowMorePaths => {
                 s.limit += LIST_STEP
                 reload(mut s, mut store)?
             }
@@ -402,7 +449,7 @@ priv fn run_window(mut s: State, control: Control, mut store: Store) -> u8 needs
     defer runner.close()
     let host: u64 = 0
     while runner.next(mut s,
-        { _s, mut sh => sh.window(ui.app.MAIN, "Mock Server", 1200.0, 720.0) },
+        { _s, mut sh => sh.window(ui.app.MAIN, "Mock Server", 1200.0 * SCALE, 660.0 * SCALE) },
         { _id, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds => provide { Clipboard.Window(host) } { on(mut s, move msg, mut cmds, control, mut store) } },
     ) {

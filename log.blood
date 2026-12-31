@@ -1,0 +1,94 @@
+/// The request log: a SQLite file the window writes to and reads its list from.
+namespace mock_server
+
+/// A request as it arrived. `headers` holds the raw header lines, `body` the decoded body.
+pub struct Request {
+    at: std.time.Timestamp
+    method: str
+    target: str
+    headers: Vec<u8>
+    body: Vec<u8>
+}
+
+/// What the list shows of a logged request.
+pub struct Summary {
+    id: i64
+    at: std.time.Timestamp
+    method: str
+    target: str
+}
+
+pub struct RequestLog {
+    db: bsqlite.Database
+}
+
+priv const SCHEMA: str = "CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, headers BLOB NOT NULL, body BLOB NOT NULL)"
+
+priv fn RequestLog.with_schema(move db: bsqlite.Database) -> RequestLog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let log = RequestLog { db }
+    errdefer log.close()
+    let _ = log.db.exec(SCHEMA)?
+    log
+}
+
+/// Opens the log at `path`, creating it if needed.
+pub fn RequestLog.open(path: str) -> RequestLog needs { std.sys.Fs } fails { bsqlite.Error } {
+    RequestLog.with_schema(bsqlite.Database.open_rw(path)?)?
+}
+
+/// A log that is gone when the program ends.
+pub fn RequestLog.in_memory() -> RequestLog needs { std.sys.Fs } fails { bsqlite.Error } {
+    RequestLog.with_schema(bsqlite.Database.open_memory_rw()?)?
+}
+
+pub fn RequestLog.close(move log: RequestLog) needs { std.sys.Fs } {
+    let RequestLog { db } = move log
+    db.close()
+}
+
+/// Stores all of `requests`, or none if one fails.
+pub fn RequestLog.add(mut log: RequestLog, requests: Vec<Request>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    log.db.transaction { mut db =>
+        for r in requests {
+            let _ = db.exec_params("INSERT INTO requests (at_ns, method, target, headers, body) VALUES (?, ?, ?, ?, ?)", [
+                .Int(r.at.ns), .Text(std.bytes.of_str(r.method)), .Text(std.bytes.of_str(r.target)), .Blob(r.headers.clone()), .Blob(r.body.clone()),
+            ])?
+        }
+    }?
+}
+
+/// The newest `limit` requests, newest first.
+pub fn RequestLog.newest(mut log: RequestLog, limit: u64) -> Vec<Summary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = log.db.query_params("SELECT id, at_ns, method, target FROM requests ORDER BY id DESC LIMIT ?", [.Int(limit.to_i64())])?
+    let out: Vec<Summary> = []
+    for row in rows.rows {
+        out.push(Summary {
+            id: row.vals[0].as_i64() ?? 0
+            at: std.time.Timestamp { ns: row.vals[1].as_i64() ?? 0 }
+            method: text_of(row.vals[2])
+            target: text_of(row.vals[3])
+        })
+    }
+    out
+}
+
+/// The whole request `id`, or `.None` if there is none.
+pub fn RequestLog.find(mut log: RequestLog, id: i64) -> Option<Request> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = log.db.query_params("SELECT at_ns, method, target, headers, body FROM requests WHERE id = ?", [.Int(id)])?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(Request {
+        at: std.time.Timestamp { ns: row.vals[0].as_i64() ?? 0 }
+        method: text_of(row.vals[1])
+        target: text_of(row.vals[2])
+        headers: blob_of(row.vals[3])
+        body: blob_of(row.vals[4])
+    })
+}
+
+priv fn text_of(v: bsqlite.OwnedVal) -> str {
+    match v.as_str() { .Some(s) => s.clone(), .None => "" }
+}
+
+priv fn blob_of(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v.as_blob() { .Some(b) => b.to_vec(), .None => [] }
+}

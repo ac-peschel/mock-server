@@ -1,7 +1,13 @@
-/// The window: a port field and one button that starts and stops the mock server.
+/// The window: starts and stops the mock server, and shows the requests it has logged.
 namespace mock_server
 
 priv const DEFAULT_PORT: str = "8080"
+/// In the folder the program is started from.
+priv const LOG_PATH: str = "requests.db"
+/// How many requests the list shows at first, and how many more each "Ältere anzeigen" adds.
+priv const LIST_STEP: u64 = 200
+/// The most bytes of headers or body the details draw; the log keeps all of them.
+priv const SHOWN_BYTES: u64 = 20_000
 
 @derive(Eq, Show)
 pub enum Status {
@@ -14,13 +20,32 @@ pub enum Status {
 pub enum Msg {
     PortEdited { change: ui.FieldChange }
     Toggle
-    /// Checks whether the background server has ended; repeats while there is one.
+    Select { id: i64 }
+    ShowOlder
+    /// Logs new requests and checks whether the server has ended; repeats while there is one.
     Poll
 }
 
 pub struct State {
     port: ui.TextField
     status: Status = .Stopped
+    rows: Vec<Row> = []
+    limit: u64 = LIST_STEP
+    selected: Option<Selected> = .None
+    /// A problem with the log, or "".
+    log_problem: str = ""
+}
+
+/// A request in the list, with its local time as text.
+pub struct Row {
+    summary: Summary
+    time: str
+}
+
+pub struct Selected {
+    id: i64
+    time: str
+    request: Request
 }
 
 pub fn State.new() -> State {
@@ -47,16 +72,23 @@ pub struct Control {
     jobs: std.sync.Channel<http.BoundServer>
     /// The latest server's handle until `reap` finds that it has ended.
     current: std.sync.Mutex<Option<http.ServerHandle>>
+    /// Received requests on their way to the log.
+    seen: std.sync.Channel<Request>
 }
 
 pub fn Control.new() -> Control {
-    Control { jobs: std.sync.Channel.new<http.BoundServer>(1), current: std.sync.Mutex.new<Option<http.ServerHandle>>(.None) }
+    Control {
+        jobs: std.sync.Channel.new<http.BoundServer>(1)
+        current: std.sync.Mutex.new<Option<http.ServerHandle>>(.None)
+        seen: std.sync.Channel.new<Request>(0)
+    }
 }
 
 pub fn Control.release(move c: Control) needs { std.sys.Net } {
-    let Control { jobs, current } = move c
+    let Control { jobs, current, seen } = move c
     if std.sync.Mutex.into_inner(move current) is .Some(handle) { handle.release() }
     std.sync.Channel.close_drain(move jobs) { move server => server.close() }
+    std.sync.Channel.release(move seen)
 }
 
 priv fn start(mut s: State, control: Control) needs { std.sys.Net } {
@@ -96,57 +128,191 @@ priv fn reap(control: Control) -> bool {
     }
 }
 
+/// Moves the requests received so far into the log, and says whether there were any.
+priv fn store_seen(control: Control, mut log: RequestLog) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fresh: Vec<Request> = []
+    while true {
+        let next = control.seen.try_recv()
+        if move next is .Ok(request) { fresh.push(move request) } else { break }
+    }
+    if fresh.is_empty() { return false }
+    log.add(fresh)?
+    true
+}
+
+priv fn reload(mut s: State, mut log: RequestLog) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows: Vec<Row> = []
+    for summary in move log.newest(s.limit)? {
+        let time = local_time(summary.at)
+        rows.push(Row { summary, time })
+    }
+    s.rows = move rows
+}
+
+/// `at` as local date and time with milliseconds, in UTC if the time zone is unknown.
+priv fn local_time(at: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let t = std.time.local(at) ?? std.time.at_offset(at, 0)
+    // `%N` gives nine digits; the first three are milliseconds.
+    let full = std.time.format_civil(t, "%F %T.%N")
+    full[0..full.len() - 6].clone()
+}
+
+/// `bytes` for the details: text, or hex if they hold control characters, cut off after `SHOWN_BYTES`.
+/// In text, bytes that aren't UTF-8 show as `�`.
+pub fn printable(bytes: [u8]) -> str {
+    if bytes.len() == 0 { return "(leer)" }
+    let shown = bytes[0..std.num.min(bytes.len(), SHOWN_BYTES)]
+    let text = if is_binary(shown) { std.enc.hex_str(shown) } else { std.text.from_utf8_lossy(shown) }
+    if shown.len() < bytes.len() { text.push("\n… (${bytes.len()} Bytes insgesamt)") }
+    text
+}
+
+priv fn is_binary(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 32 && b != '\t' && b != '\n' && b != '\r' { return true }
+    }
+    false
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let page = v.style(ui.Style { pad: ui.Insets.xy(16.0, 16.0), bg: .Some(theme.bg), color: .Some(theme.text) })
+    v.col("page", ui.Box { h: .Fill, gap: 12.0, style: page }) { mut v =>
+        draw_controls(s, mut v)
+        if s.log_problem != "" {
+            v.text("log_problem", s.log_problem, v.style(ui.Style { color: .Some(theme.accent) }))
+        }
+        v.row("log", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            draw_list(s, mut v)
+            draw_details(s, mut v)
+        }
+    }
+}
+
+priv fn draw_controls(s: State, mut v: ui.View<Msg>) {
     let active = s.status.is_active()
     let theme = ui.Theme.dark()
-    let page = v.style(ui.Style { pad: ui.Insets.xy(24.0, 24.0), bg: .Some(theme.bg) })
-    v.col("page", ui.Box { h: .Fill, gap: 12.0, style: page }) { mut v =>
+    v.row("controls", ui.Box { gap: 12.0, align: .Center }) { mut v =>
         v.text("port_label", "Port", v.style(ui.Style { color: .Some(theme.subtle) }))
-        ui.kit.field(mut v, "port", "Port", s.port, .Dark, { move change => Msg.PortEdited { change } })
-        ui.kit.button(mut v, "toggle", if active { "Stop" } else { "Start" }, .{
-            kind: if active { .Danger } else { .Primary }
-            size: .Lg
-            fill: true
-            disabled: s.status is .Stopping
-        }, .Dark, Msg.Toggle)
+        v.row("port_box", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
+            ui.kit.field(mut v, "port", "Port", s.port, .Dark, { move change => Msg.PortEdited { change } })
+        }
+        v.row("toggle_box", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v =>
+            ui.kit.button(mut v, "toggle", if active { "Stop" } else { "Start" }, .{
+                kind: if active { .Danger } else { .Primary }
+                fill: true
+                disabled: s.status is .Stopping
+            }, .Dark, Msg.Toggle)
+        }
         v.text("status", s.status.text(), v.style(ui.Style { color: .Some(theme.text) }))
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control) needs { std.sys.Net } {
-    match move msg {
-        .PortEdited { change } => if !s.status.is_active() { let _ = s.port.apply_change(change) }
-        .Toggle => match s.status {
-            .Running { .. } => {
-                request_stop(control)
-                s.status = .Stopping
-            }
-            .Stopping => {}
-            .Stopped | .Failed { .. } => {
-                start(mut s, control)
-                if s.status.is_active() { cmds.after(std.time.millis(100), Msg.Poll) }
+priv fn draw_list(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.xy(6.0, 6.0) })
+    let hover = ui.Color.over_srgb(theme.surface, theme.text, 0.06)
+    let plain = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, hover_bg: .Some(hover), clip_children: true })
+    let chosen = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, bg: .Some(ui.Color.over_srgb(theme.surface, theme.text, 0.14)), clip_children: true })
+    let dim = v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let bold = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let line = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let selected: i64 = if s.selected is .Some(sel) { sel.id } else { 0 }
+    v.scroll("list", ui.Box { w: .Fixed { pt: 420.0 }, h: .Fill, gap: 2.0, style: panel }) { mut v =>
+        if s.rows.is_empty() { v.text("empty", "Noch keine Requests", dim) }
+        for row in s.rows {
+            let id = row.summary.id
+            v.row_ix(id.to_u64(), ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 30.0 }, style: if id == selected { chosen } else { plain } }) { mut v =>
+                v.on_click(.Select { id })
+                v.text_box("time", row.time, .Fixed { pt: 175.0 }, .Hug, dim)
+                v.text_box("method", row.summary.method, .Fixed { pt: 66.0 }, .Hug, bold)
+                v.text_box("target", row.summary.target, .Fill, .Fixed { pt: 18.0 }, line)
             }
         }
-        .Poll => if !reap(control) {
-            cmds.after(std.time.millis(100), Msg.Poll)
-        } else {
-            s.status = if s.status is .Stopping { .Stopped } else { .Failed { reason: "Server unerwartet beendet" } }
+        if s.rows.len() >= s.limit { v.button("older", "Ältere anzeigen", .ShowOlder) }
+    }
+}
+
+priv fn draw_details(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let title = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let dim = v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let mono = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    v.scroll("details", ui.Box { h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        match s.selected {
+            .None => v.text("hint", "Request auswählen, um Details zu sehen", dim)
+            .Some(sel) => {
+                let r = sel.request
+                v.text("title", "${r.method} ${r.target}", title)
+                v.text("time", sel.time, dim)
+                v.text("headers_label", "Header", dim)
+                v.text_box("headers", printable(r.headers), .Fill, .Hug, mono)
+                v.text("body_label", "Body (${r.body.len()} Bytes)", dim)
+                v.text_box("body", printable(r.body), .Fill, .Hug, mono)
+            }
         }
     }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control, mut log: RequestLog) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    try {
+        match move msg {
+            .PortEdited { change } => if !s.status.is_active() { let _ = s.port.apply_change(change) }
+            .Toggle => match s.status {
+                .Running { .. } => {
+                    request_stop(control)
+                    s.status = .Stopping
+                }
+                .Stopping => {}
+                .Stopped | .Failed { .. } => {
+                    start(mut s, control)
+                    if s.status.is_active() { cmds.after(std.time.millis(100), Msg.Poll) }
+                }
+            }
+            .Select { id } => {
+                if log.find(id)? is .Some(request) {
+                    let time = local_time(request.at)
+                    s.selected = .Some(Selected { id, time, request })
+                }
+            }
+            .ShowOlder => {
+                s.limit += LIST_STEP
+                reload(mut s, mut log)?
+            }
+            .Poll => {
+                // Look for the end first: a server that has ended can't add requests any more.
+                if !reap(control) {
+                    cmds.after(std.time.millis(100), Msg.Poll)
+                } else {
+                    s.status = if s.status is .Stopping { .Stopped } else { .Failed { reason: "Server unerwartet beendet" } }
+                }
+                if store_seen(control, mut log)? { reload(mut s, mut log)? }
+            }
+        }
+    } catch { e => s.log_problem = "Fehler im Request-Log: $e" }
     s.port.read_only = s.status.is_active()
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let s = State.new()
+        let log = try { RequestLog.open(LOG_PATH)? } catch { e => {
+            s.log_problem = "$LOG_PATH lässt sich nicht öffnen ($e), Requests werden nicht gespeichert. Läuft die App schon?"
+            RequestLog.in_memory() ?? return 1
+        } }
+        reload(mut s, mut log) catch { e => s.log_problem = "Fehler im Request-Log: $e" }
         let control = Control.new()
         let code: u8 = 0
         scope {
-            let worker = fork { run_servers(control.jobs) }
-            code = ui.app.run("Mock Server", 360.0, 230.0, State.new(), draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, control) })
+            let worker = fork { run_servers(control.jobs, control.seen) }
+            code = ui.app.run("Mock Server", 1000.0, 640.0, move s, draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, control, mut log) })
             request_stop(control)
             std.sync.Channel.close(control.jobs)
             worker.join_ok()
         }
+        store_seen(control, mut log) catch { e => { std.sys.Stdio.eprintln("mock_server: last requests not logged: $e"); false } }
+        log.close()
         control.release()
         code
     }

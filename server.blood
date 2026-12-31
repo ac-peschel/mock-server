@@ -1,18 +1,27 @@
-/// The mock HTTP server: its routes, and starting and stopping it from another thread.
+/// The mock HTTP server: it accepts and records every request, and runs on a background task.
 namespace mock_server
 
-priv const ROUTE_HEALTH: u32 = 0
-
-/// Answers every request the mock server receives.
-pub layer MockApp: http.App {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/health", ROUTE_HEALTH)?
-    }
+/// Answers every method and path with 200 and passes the request on to `seen`.
+pub layer CatchAll(seen: std.sync.Channel<Request>): http.App needs { std.sys.Clock } {
+    // No routes: `handle` also gets the requests that match none.
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let target = req.head.target
+        let _ = seen.send(Request {
+            at: std.sys.Clock.wall()
+            method: http.method_name(req.method())
+            target: http.text(req.rx.view_of(), target.off.to_u64(), target.off.to_u64() + target.len.to_u64()) ?? ""
+            headers: span_bytes(req, req.head.headers)
+            body: req.body_bytes().to_vec()
+        })
         http.Response.text(200, "OK\n")
     }
+}
+
+priv fn span_bytes(req: http.Request, span: std.bytes.Span) -> Vec<u8> {
+    let off = span.off.to_u64()
+    req.rx.view_range(off, off + span.len.to_u64()).to_vec()
 }
 
 /// Reads a TCP port from user input; `.None` unless it is a number from 1 to 65535.
@@ -23,12 +32,14 @@ pub fn parse_port(text: str) -> Option<u16> {
 
 /// Binds `port` on 127.0.0.1, so a port that is already taken fails here and not in the background.
 pub fn bind(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
-    http.BoundServer.bind(http.ServerConfig { port, drain_ms: 500 })?
+    // Requests over these limits get an error reply without reaching the log.
+    let config = http.Config { max_body: 16 * 1024 * 1024, max_head: 64 * 1024, max_headers: 200 }
+    http.BoundServer.bind(http.ServerConfig { port, config, drain_ms: 500 })?
 }
 
 /// Runs each server sent through `jobs` until it is shut down; returns once `jobs` is closed.
-pub fn run_servers(jobs: std.sync.Channel<http.BoundServer>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    provide { MockApp, http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+pub fn run_servers(jobs: std.sync.Channel<http.BoundServer>, seen: std.sync.Channel<Request>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { CatchAll(seen), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         while true {
             let next = try jobs.recv()
             match move next {

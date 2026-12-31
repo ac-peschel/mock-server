@@ -12,15 +12,29 @@ test "ports are read from text" {
     assert parse_port("99999999999999999999999") == .None
 }
 
-test "health answers 200 and other paths 404" {
-    provide { MockApp } {
-        assert http.call(.Get, "/health").status == 200
-        assert http.call(.Get, "/other").status == 404
+test "every method and path gets 200 and is passed on whole" {
+    provide { std.sys.Clock.Fixed } {
+        let seen = std.sync.Channel.new<Request>(0)
+        defer std.sync.Channel.release(move seen)
+        provide { CatchAll(seen) } {
+            assert http.call(.Get, "/").status == 200
+            assert http.call(.Post, "/a/b?x=1", "X-Test: yes", "{}").status == 200
+            assert http.call(.Delete, "/health").status == 200
+            assert http.call(.Options, "/x").status == 200
+        }
+        assert seen.recv()?.target == "/"
+        let post = seen.recv()?
+        assert post.method == "POST"
+        assert post.target == "/a/b?x=1"
+        assert printable(post.headers).contains("X-Test: yes")
+        assert printable(post.body) == "{}"
+        assert seen.recv()?.method == "DELETE"
+        assert seen.recv()?.method == "OPTIONS"
     }
 }
 
-/// Whether a real `GET /health` over a socket gets a 200; `false` too if nothing is listening.
-priv fn is_healthy(port: u16) -> bool needs { std.sys.Net } {
+/// Whether a real request over a socket gets a 200; `false` too if nothing is listening.
+priv fn is_answering(port: u16) -> bool needs { std.sys.Net } {
     let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
     try {
         let fd = std.sys.Net.connect(peer, .None)?
@@ -32,10 +46,10 @@ priv fn is_healthy(port: u16) -> bool needs { std.sys.Net } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn wait_until_stopped(mut s: State, control: Control) needs { std.sys.Net, std.tasks.Tasks } {
+priv fn wait_until_stopped(mut s: State, control: Control, mut log: RequestLog) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let cmds = ui.Cmds.new<Msg>()
     for _ in 0..100 {
-        on(mut s, Msg.Poll, mut cmds, control)
+        on(mut s, Msg.Poll, mut cmds, control, mut log)
         if s.status == .Stopped { return }
         std.tasks.sleep(std.time.millis(20)) ?? return
     }
@@ -49,63 +63,114 @@ test "the button starts, stops and restarts a real server" {
         probe.close()
         probe_handle.release()
 
+        let log = RequestLog.in_memory()?
+        defer log.close()
         let control = Control.new()
+        defer control.release()
         let s = State.new()
         assert s.port.value == "8080"
         s.port.set("$port")
         let cmds = ui.Cmds.new<Msg>()
         scope {
-            let worker = fork { run_servers(control.jobs) }
-            for _ in 0..2 {
-                on(mut s, Msg.Toggle, mut cmds, control)
+            let worker = fork { run_servers(control.jobs, control.seen) }
+            for round in 1..=2u64 {
+                on(mut s, Msg.Toggle, mut cmds, control, mut log)
                 assert s.status == .Running { port }
                 assert s.port.read_only
-                assert is_healthy(port)
+                assert is_answering(port)
 
                 // A second window can't take the same port.
                 let other = State.new()
                 other.port.set("$port")
-                on(mut other, Msg.Toggle, mut cmds, control)
+                on(mut other, Msg.Toggle, mut cmds, control, mut log)
                 assert other.status is .Failed { .. }
 
-                on(mut s, Msg.Toggle, mut cmds, control)
+                on(mut s, Msg.Toggle, mut cmds, control, mut log)
                 assert s.status == .Stopping
-                wait_until_stopped(mut s, control)
+                wait_until_stopped(mut s, control, mut log)
                 assert s.status == .Stopped
                 assert !s.port.read_only
-                assert !is_healthy(port)
+                assert !is_answering(port)
+
+                // Everything received is listed by the time the server has stopped.
+                assert s.rows.len() == round
+                assert s.rows[0].summary.target == "/health"
             }
             std.sync.Channel.close(control.jobs)
             worker.join_ok()
         }
-        control.release()
     }
 }
 
 test "an invalid port is refused" {
     provide { std.sys.Host } {
+        let log = RequestLog.in_memory()?
+        defer log.close()
         let control = Control.new()
+        defer control.release()
         let s = State.new()
         s.port.set("99999")
         let cmds = ui.Cmds.new<Msg>()
-        on(mut s, Msg.Toggle, mut cmds, control)
+        on(mut s, Msg.Toggle, mut cmds, control, mut log)
         assert s.status is .Failed { .. }
         assert cmds.is_empty()
-        control.release()
     }
 }
 
 test "the port can be edited only while no server is running" {
     provide { std.sys.Host } {
+        let log = RequestLog.in_memory()?
+        defer log.close()
         let control = Control.new()
+        defer control.release()
         let s = State.new()
         let cmds = ui.Cmds.new<Msg>()
         s.port.select_all()
-        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "9123" } }, mut cmds, control)
+        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "9123" } }, mut cmds, control, mut log)
         assert s.port.value == "9123"
         s.status = .Running { port: 9123 }
-        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "7000" } }, mut cmds, control)
+        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "7000" } }, mut cmds, control, mut log)
         assert s.port.value == "9123"
-        control.release()
     }
+}
+
+test "the log survives reopening and lists the newest first" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mock_server")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "requests.db")
+        let requests: Vec<Request> = []
+        for i in 0..3u64 {
+            requests.push(Request { at: std.time.Timestamp { ns: i.to_i64() }, method: "PUT", target: "/$i", headers: std.bytes.of_str("A: ä\r\n"), body: [0, 255, 10] })
+        }
+        {
+            let log = RequestLog.open(path)?
+            defer log.close()
+            log.add(requests)?
+        }
+
+        let again = RequestLog.open(path)?
+        defer again.close()
+        let newest = again.newest(2)?
+        assert newest.len() == 2
+        assert newest[0].target == "/2"
+        assert newest[1].target == "/1"
+        let .Some(found) = again.find(newest[0].id)? else { assert false; return }
+        assert found.at.ns == 2
+        assert found.method == "PUT"
+        assert printable(found.headers) == "A: ä\r\n"
+        assert found.body == [0, 255, 10]
+        assert again.find(99)? is .None
+    }
+}
+
+test "details show text as is, binary as hex, and cut long bodies" {
+    assert printable([]) == "(leer)"
+    assert printable(b"hi") == "hi"
+    assert printable([255, 0]) == "ff00"
+    assert printable([77, 252, 108]) == "M�l"
+    let long: Vec<u8> = Vec.filled<u8>(50_000, 97)
+    let shown = printable(long)
+    assert shown.len() < 20_100
+    assert shown.ends_with("(50000 Bytes insgesamt)")
 }

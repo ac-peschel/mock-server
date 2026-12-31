@@ -18,8 +18,14 @@ test "ports are read from text" {
 }
 
 /// Sends one request to the server's handler, without a socket.
-priv fn send(workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Channel<Request>, method: http.Method, target: str, headers: str = "", body: str = "") -> http.Response needs { std.sys.Clock } {
-    provide { CatchAll(workspaces, seen) } { http.call(method, target, headers, body) }
+priv fn send(workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Channel<Request>, method: http.Method, target: str, headers: str = "", body: str = "", cors: bool = false) -> http.Response needs { std.sys.Clock } {
+    let allowed = std.sync.Atomic.new<bool>(cors)
+    defer { let _ = std.sync.Atomic.into_inner(move allowed) }
+    answer(workspaces, allowed, seen, method, target, headers, body)
+}
+
+priv fn answer(workspaces: std.sync.Mutex<Vec<Workspace>>, cors: std.sync.Atomic<bool>, seen: std.sync.Channel<Request>, method: http.Method, target: str, headers: str, body: str) -> http.Response needs { std.sys.Clock } {
+    provide { CatchAll(workspaces, cors, seen) } { http.call(method, target, headers, body) }
 }
 
 test "every method and path gets 200 and is passed on whole" {
@@ -42,6 +48,44 @@ test "every method and path gets 200 and is passed on whole" {
         assert post.workspace is .None
         assert seen.recv()?.method == "DELETE"
         assert seen.recv()?.method == "OPTIONS"
+    }
+}
+
+test "with CORS on, a page of any origin gets through, also to a workspace with access rules" {
+    provide { std.sys.Clock.Fixed } {
+        let seen = std.sync.Channel.new<Request>(0)
+        defer std.sync.Channel.release(move seen)
+        let list = std.sync.Mutex.new<Vec<Workspace>>([Workspace { id: 7, path: "/ws1", bearer: true, token: "t" }])
+        defer { let _ = std.sync.Mutex.into_inner(move list) }
+        let origin = "Origin: http://localhost:5173"
+        let ask = "$origin\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: authorization,content-type"
+
+        let off = send(list, seen, .Options, "/ws1/a", ask)
+        assert off.status == 401
+        assert off.header("Access-Control-Allow-Origin") is .None
+        assert seen.recv()?.status == 401
+
+        let preflight = send(list, seen, .Options, "/ws1/a", ask, "", true)
+        assert preflight.status == 204
+        assert preflight.header("Access-Control-Allow-Origin") == .Some("http://localhost:5173")
+        assert preflight.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert preflight.header("Access-Control-Allow-Methods") == .Some("PUT")
+        assert preflight.header("Access-Control-Allow-Headers") == .Some("authorization,content-type")
+        assert preflight.header("Vary") == .Some("Origin")
+        let logged = seen.recv()?
+        assert logged.status == 204 && logged.workspace == .Some(7)
+
+        // The request itself still needs its token, and the page may read the refusal.
+        let refused = send(list, seen, .Put, "/ws1/a", origin, "", true)
+        assert refused.status == 401
+        assert refused.header("Access-Control-Allow-Origin") == .Some("http://localhost:5173")
+        let allowed = send(list, seen, .Put, "/ws1/a", "$origin\r\nAuthorization: Bearer t", "", true)
+        assert allowed.status == 200
+        assert allowed.header("Access-Control-Allow-Origin") == .Some("http://localhost:5173")
+
+        // Without an origin, or as a plain OPTIONS, nothing else changes.
+        assert send(list, seen, .Get, "/", "", "", true).header("Access-Control-Allow-Origin") is .None
+        assert send(list, seen, .Options, "/", origin, "", true).status == 200
     }
 }
 
@@ -84,7 +128,7 @@ test "the button starts, stops and restarts a real server" {
         s.port.set("$port")
         let cmds = ui.Cmds.new<Msg>()
         scope {
-            let worker = fork { run_servers(control.jobs, control.workspaces, control.seen) }
+            let worker = fork { run_servers(control.jobs, control.workspaces, control.cors, control.seen) }
             for round in 1..=2u64 {
                 on(mut s, Msg.Toggle, mut cmds, control, mut store)
                 assert s.status == .Running { port }

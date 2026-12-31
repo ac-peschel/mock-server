@@ -1,4 +1,4 @@
-/// The SQLite file with the request log and the workspaces. Only the window uses it.
+/// The SQLite file with the request log, the workspaces and the settings. Only the window uses it.
 namespace mock_server
 
 /// A request as it arrived. `headers` holds the raw header lines, `body` the decoded body.
@@ -26,11 +26,13 @@ pub struct Store {
 }
 
 /// Step `i` brings a file from `PRAGMA user_version` `i` to `i + 1`. Only ever add steps.
-priv const MIGRATIONS: [str; 3] = [
+priv const MIGRATIONS: [str; 4] = [
     "CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, headers BLOB NOT NULL, body BLOB NOT NULL)",
     "ALTER TABLE requests ADD COLUMN status INTEGER NOT NULL DEFAULT 0; ALTER TABLE requests ADD COLUMN workspace_id INTEGER; CREATE INDEX requests_by_workspace ON requests (workspace_id, id); CREATE TABLE workspaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, basic INTEGER NOT NULL, user TEXT NOT NULL, password TEXT NOT NULL, bearer INTEGER NOT NULL, token TEXT NOT NULL); CREATE TABLE endpoints (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL, content_type TEXT NOT NULL, body TEXT NOT NULL, UNIQUE (workspace_id, method, path))",
     // `path` is `path_of(target)`, for grouping.
     "ALTER TABLE requests ADD COLUMN path TEXT NOT NULL DEFAULT ''; UPDATE requests SET path = CASE WHEN instr(target, '?') > 0 THEN substr(target, 1, instr(target, '?') - 1) ELSE target END; DROP INDEX requests_by_workspace; CREATE INDEX requests_by_path ON requests (workspace_id, path, id)",
+    // Always exactly one row.
+    "CREATE TABLE settings (cors INTEGER NOT NULL); INSERT INTO settings (cors) VALUES (0)",
 ]
 
 priv fn Store.with_schema(move db: bsqlite.Database) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -175,6 +177,16 @@ pub fn Store.save_endpoint(mut store: Store, workspace: i64, e: Endpoint) needs 
 
 pub fn Store.delete_endpoint(mut store: Store, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = store.db.exec_params("DELETE FROM endpoints WHERE id = ?", [.Int(id)])?
+}
+
+/// Whether CORS is on; off in a new file.
+pub fn Store.cors(mut store: Store) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query("SELECT cors FROM settings")?
+    if rows.get(0) is .Some(row) { int_of(row.vals[0]) != 0 } else { false }
+}
+
+pub fn Store.save_cors(mut store: Store, on: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = store.db.exec_params("UPDATE settings SET cors = ?", [flag(on)])?
 }
 
 priv fn text(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }

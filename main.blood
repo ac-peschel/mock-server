@@ -20,6 +20,7 @@ pub enum Status {
 pub enum Msg {
     PortEdited { change: ui.FieldChange }
     Toggle
+    ToggleCors
     Select { id: i64 }
     /// Shows or hides the requests of a path.
     ToggleGroup { path: str }
@@ -78,6 +79,8 @@ priv fn EndpointForm.of(e: Endpoint) -> EndpointForm {
 pub struct State {
     port: ui.TextField
     status: Status = .Stopped
+    /// Whether web pages of other origins may read the answers.
+    cors: bool = false
     /// The requested paths of the open workspace.
     groups: Vec<Group> = []
     /// How many of them to show at most.
@@ -152,6 +155,8 @@ pub struct Control {
     current: std.sync.Mutex<Option<http.ServerHandle>>
     /// What the server answers by; a copy of `State.workspaces`.
     workspaces: std.sync.Mutex<Vec<Workspace>>
+    /// What the server goes by; a copy of `State.cors`.
+    cors: std.sync.Atomic<bool>
     /// Received requests on their way to the log.
     seen: std.sync.Channel<Request>
 }
@@ -161,12 +166,14 @@ pub fn Control.new() -> Control {
         jobs: std.sync.Channel.new<http.BoundServer>(1)
         current: std.sync.Mutex.new<Option<http.ServerHandle>>(.None)
         workspaces: std.sync.Mutex.new<Vec<Workspace>>([])
+        cors: std.sync.Atomic.new<bool>(false)
         seen: std.sync.Channel.new<Request>(0)
     }
 }
 
 pub fn Control.release(move c: Control) needs { std.sys.Net } {
-    let Control { jobs, current, workspaces, seen } = move c
+    let Control { jobs, current, workspaces, cors, seen } = move c
+    let _ = std.sync.Atomic.into_inner(move cors)
     let _ = std.sync.Mutex.into_inner(move workspaces)
     if std.sync.Mutex.into_inner(move current) is .Some(handle) { handle.release() }
     std.sync.Channel.close_drain(move jobs) { move server => server.close() }
@@ -288,6 +295,12 @@ priv fn load_workspaces(mut s: State, control: Control, mut store: Store) needs 
     control.workspaces.with { mut list => list = move copy }
 }
 
+/// Turns CORS on or off, for the server too.
+priv fn set_cors(mut s: State, control: Control, on: bool) {
+    s.cors = on
+    control.cors.store(on, .Release)
+}
+
 /// The open workspace, if there is one.
 priv fn State.current(s: State) -> Option<Workspace> {
     for w in s.workspaces { if s.open == .Some(w.id) { return .Some(w.clone()) } }
@@ -393,6 +406,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control,
                     if s.status.is_active() { cmds.after(std.time.millis(100), Msg.Poll) }
                 }
             }
+            .ToggleCors => {
+                set_cors(mut s, control, !s.cors)
+                store.save_cors(s.cors)?
+            }
             .Select { id } => {
                 if store.find(id)? is .Some(request) {
                     let time = local_time(request.at)
@@ -484,12 +501,13 @@ pub fn main() -> u8 {
         } }
         let control = Control.new()
         try {
+            set_cors(mut s, control, store.cors()?)
             load_workspaces(mut s, control, mut store)?
             reload(mut s, mut store)?
         } catch { e => s.log_problem = "Fehler in $LOG_PATH: $e" }
         let code: u8 = 0
         scope {
-            let worker = fork { run_servers(control.jobs, control.workspaces, control.seen) }
+            let worker = fork { run_servers(control.jobs, control.workspaces, control.cors, control.seen) }
             code = run_window(mut s, control, mut store)
             request_stop(control)
             std.sync.Channel.close(control.jobs)

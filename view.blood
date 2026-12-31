@@ -46,6 +46,7 @@ priv fn draw_controls(s: State, mut v: ui.View<Msg>) {
         v.row("toggle_box", ui.Box { w: .Fixed(100.0 * SCALE) }) { mut v =>
             button(mut v, "toggle", if active { "Stop" } else { "Start" }, if active { .Danger } else { .Primary }, Msg.Toggle, .Fill, s.status is .Stopping)
         }
+        v.row("cors_box", ui.Box { w: .Fixed(100.0 * SCALE) }) { mut v => switch(mut v, "cors", "CORS", s.cors, Msg.ToggleCors) }
         v.text("status", s.status.text(), v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0 * SCALE, ui.FACE_REGULAR) }))
         v.spacer("gap", .Fill, .Fixed(1.0 * SCALE))
         button(mut v, "new_workspace", "+ Workspace", .Secondary, Msg.NewWorkspace)

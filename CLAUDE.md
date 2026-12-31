@@ -42,7 +42,7 @@ wait; tail -n 30 $T/test $T/lint $T/build
 
 - Der UI-Thread besitzt `State` und `Store`. Alle Änderungen laufen über `Msg` und `on` in `main.blood`; `view.blood` zeichnet nur.
 - Start: Der UI-Thread bindet den Port und schickt den Server über `Control.jobs` an den Task `run_servers`. Stop: `ServerHandle.shutdown()`; `Msg.Poll` (alle 100 ms) merkt, wann er beendet ist.
-- Der Server fasst die Datenbank nie an. Er schickt Requests über `Control.seen`, `Poll` speichert sie. Er antwortet nach `Control.workspaces`, einer Kopie von `State.workspaces`. Nach jeder Änderung an Workspaces oder Endpoints deshalb `load_workspaces` aufrufen.
+- Der Server fasst die Datenbank nie an. Er schickt Requests über `Control.seen`, `Poll` speichert sie. Er antwortet nach `Control.workspaces`, einer Kopie von `State.workspaces`. Nach jeder Änderung an Workspaces oder Endpoints deshalb `load_workspaces` aufrufen. Ebenso ist `Control.cors` eine Kopie von `State.cors`; beide setzt `set_cors`.
 - `on` schließt das Methoden-Dropdown bei jeder Nachricht außer `Poll`.
 
 - Request-Bodys werden nur für die Anzeige eingerückt (`Selected.json`), gespeichert bleiben sie unverändert. Bodys von Responses werden nie umformatiert, denn sie werden genau so gesendet.
@@ -94,5 +94,5 @@ Stolperfallen:
 ## Bekannte Grenzen
 
 - Echtes Tippen, Markieren mit der Maus und die Zwischenablage im Body-Feld sind nur automatisch getestet oder gar nicht, nie von Hand durch einen Agent.
-- Keine CORS-Header und keine Platzhalter in Pfaden (`/users/:id`).
+- Keine Platzhalter in Pfaden (`/users/:id`).
 - Nur unter Windows ausprobiert.

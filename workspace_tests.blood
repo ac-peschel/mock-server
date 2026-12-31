@@ -1,0 +1,109 @@
+namespace mock_server
+
+test "paths are cleaned, and unusable ones refused" {
+    assert clean_path("ws1") == .Some("/ws1")
+    assert clean_path(" //ws1/a/ ") == .Some("/ws1/a")
+    assert clean_path("") == .Some("/")
+    assert clean_path("/a b") is .None
+    assert clean_path("/a?b") is .None
+    assert clean_path("/ä") is .None
+}
+
+test "a path belongs to the most specific workspace above it" {
+    let list: Vec<Workspace> = [Workspace { path: "/ws1" }, Workspace { path: "/ws1/deep" }]
+    assert workspace_at(list, "/ws1") == .Some(0)
+    assert workspace_at(list, "/ws1/x") == .Some(0)
+    assert workspace_at(list, "/ws1/deep/x") == .Some(1)
+    assert workspace_at(list, "/ws10") is .None
+    assert workspace_at(list, "/other/ws1") is .None
+}
+
+test "access needs the right credentials of a kind that is on" {
+    // user "ann", password "p:w"
+    let basic: Option<str> = .Some("Basic YW5uOnA6dw==")
+    let bearer: Option<str> = .Some("bearer t0k")
+    let open = Workspace { user: "ann", password: "p:w", token: "t0k" }
+    assert open.admits(.None)
+    let only_basic = Workspace { basic: true, ..open.clone() }
+    assert only_basic.admits(basic)
+    assert !only_basic.admits(bearer)
+    assert !only_basic.admits(.None)
+    assert !only_basic.admits(.Some("Basic YW5uOng="))
+    assert !only_basic.admits(.Some("Basic !!"))
+    let only_bearer = Workspace { bearer: true, ..open.clone() }
+    assert only_bearer.admits(bearer)
+    assert !only_bearer.admits(basic)
+    assert !only_bearer.admits(.Some("Bearer t0"))
+    assert !only_bearer.admits(.Some("Bearer"))
+    let both = Workspace { basic: true, bearer: true, ..open }
+    assert both.admits(basic)
+    assert both.admits(bearer)
+    assert !both.admits(.None)
+}
+
+test "a workspace answers with its endpoints, and 401 comes first" {
+    let w = Workspace { path: "/ws1", token: "t", endpoints: [
+        Endpoint { path: "/users", status: 418, body: "any", content_type: "text/plain" },
+        Endpoint { path: "/users", method: "GET", body: "[]" },
+        Endpoint { path: "/", status: 202, body: "root" },
+    ] }
+    let get = w.reply("GET", "/ws1/users", .None)
+    assert get.status == 200
+    assert get.content_type == "application/json"
+    assert get.body is .Text(t) && t == "[]"
+    assert w.reply("POST", "/ws1/users", .None).status == 418
+    assert w.reply("GET", "/ws1", .None).status == 202
+    assert w.reply("GET", "/ws1/users/1", .None).status == 200
+    w.bearer = true
+    let refused = w.reply("GET", "/ws1/users", .None)
+    assert refused.status == 401
+    assert refused.header("WWW-Authenticate") == .Some("Bearer realm=\"/ws1\"")
+    assert w.reply("POST", "/ws1/users", .Some("Bearer t")).status == 418
+}
+
+test "a file from before workspaces keeps its requests" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mock_server")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "requests.db")
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, headers BLOB NOT NULL, body BLOB NOT NULL); INSERT INTO requests (at_ns, method, target, headers, body) VALUES (5, 'GET', '/old', x'', x'')")?
+        }
+        for _ in 0..2 {
+            let store = Store.open(path)?
+            defer store.close()
+            let rows = store.newest(.None, 10)?
+            assert rows.len() == 1
+            assert rows[0].target == "/old"
+            assert rows[0].status == 0
+        }
+    }
+}
+
+test "workspaces and endpoints are stored, and requests outlive their workspace" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer store.close()
+        let id = store.save_workspace(Workspace { name: "Eins", path: "/ws1", basic: true, user: "u", password: "p" })?
+        assert (try store.save_workspace(Workspace { name: "Zwei", path: "/ws1" })) is .Err(.Constraint)
+        store.save_endpoint(id, Endpoint { method: "GET", path: "/a", status: 201, body: "x\ny" })?
+        assert (try store.save_endpoint(id, Endpoint { method: "GET", path: "/a" })) is .Err(.Constraint)
+        let list = store.workspaces()?
+        assert list.len() == 1
+        assert list[0].name == "Eins" && list[0].basic && !list[0].bearer && list[0].password == "p"
+        assert list[0].endpoints.len() == 1
+        assert list[0].endpoints[0].status == 201 && list[0].endpoints[0].body == "x\ny"
+
+        let r = Request { at: std.time.Timestamp { ns: 1 }, method: "GET", target: "/ws1/a", headers: [], body: [], status: 201, workspace: .Some(id) }
+        store.add([r.clone()])?
+        assert store.newest(.Some(id), 9)?.len() == 1
+        assert store.newest(.None, 9)?.len() == 0
+        store.delete_workspace(id)?
+        assert store.workspaces()?.len() == 0
+        // Also one that came in just before the workspace was deleted.
+        store.add([r])?
+        assert store.newest(.None, 9)?.len() == 2
+    }
+}

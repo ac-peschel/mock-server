@@ -1,0 +1,111 @@
+/// Workspaces: named areas under a path of their own, with access rules and fixed answers.
+namespace mock_server
+
+pub struct Workspace {
+    /// 0 until it is stored.
+    id: i64 = 0
+    name: str = ""
+    /// Like `/ws1`; the workspace owns this path and everything below it.
+    path: str = ""
+    /// With both kinds of access on, either one lets a request in; with none, all get in.
+    basic: bool = false
+    user: str = ""
+    password: str = ""
+    bearer: bool = false
+    token: str = ""
+    endpoints: Vec<Endpoint> = []
+}
+
+/// A fixed answer for one path.
+pub struct Endpoint {
+    /// 0 until it is stored.
+    id: i64 = 0
+    /// Like `GET`, or "" for every method.
+    method: str = ""
+    /// Below the workspace's path, like `/users`; `/` is the workspace's path itself.
+    path: str = ""
+    status: u16 = 200
+    content_type: str = "application/json"
+    body: str = ""
+}
+
+/// `text` as a path with one leading and no trailing slash, or `.None` if it can't be one.
+pub fn clean_path(text: str) -> Option<str> {
+    let rest: str = text.trim().clone()
+    while rest.starts_with("/") { rest = rest[1..rest.len()].clone() }
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    for b in std.bytes.of_str(rest) {
+        if b <= ' ' || b >= 127 || b == '?' || b == '#' || b == '"' || b == '\\' { return .None }
+    }
+    .Some("/$rest")
+}
+
+/// The part of `path` below `base` ("/" for `base` itself), or `.None` if it is outside.
+priv fn path_below(path: str, base: str) -> Option<str> {
+    if !path.starts_with(base) { return .None }
+    let rest: str = path[base.len()..path.len()].clone()
+    if rest == "" { return .Some("/") }
+    if rest.starts_with("/") { .Some(rest) } else { .None }
+}
+
+/// The index of the workspace that owns `path`; the most specific one if they are nested.
+pub fn workspace_at(workspaces: Vec<Workspace>, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..workspaces.len() {
+        if path_below(path, workspaces[i].path) is .Some(_) {
+            let longer = if best is .Some(b) { workspaces[i].path.len() > workspaces[b].path.len() } else { true }
+            if longer { best = .Some(i) }
+        }
+    }
+    best
+}
+
+/// Whether a request with this `Authorization` header may use `w`.
+pub fn Workspace.admits(w: Workspace, authorization: Option<str>) -> bool {
+    if !w.basic && !w.bearer { return true }
+    let .Some(value) = authorization else { return false }
+    let .Some(space) = try_find(value, " ") else { return false }
+    let scheme: str = value[0..space].clone()
+    let credentials: str = value[space..value.len()].trim().clone()
+    if w.bearer && scheme.eq_ignore_ascii_case("bearer") { return credentials == w.token }
+    if w.basic && scheme.eq_ignore_ascii_case("basic") {
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(credentials), .Standard) ?? return false
+        return std.bytes.eq(decoded, std.bytes.of_str("${w.user}:${w.password}"))
+    }
+    false
+}
+
+priv fn try_find(text: str, part: str) -> Option<u64> {
+    match (try text.find(part)) { .Ok(at) => .Some(at), .Err(_) => .None }
+}
+
+/// The endpoint for `method` and `path`; one for that very method wins over one for all.
+priv fn Workspace.endpoint_at(w: Workspace, method: str, path: str) -> Option<u64> {
+    let .Some(below) = path_below(path, w.path) else { return .None }
+    let any: Option<u64> = .None
+    for i in 0..w.endpoints.len() {
+        let e = w.endpoints[i]
+        if e.path == below {
+            if e.method == method { return .Some(i) }
+            if e.method == "" { any = .Some(i) }
+        }
+    }
+    any
+}
+
+/// What `w` answers: 401 without access, else the matching endpoint, else a plain 200.
+pub fn Workspace.reply(w: Workspace, method: str, path: str, authorization: Option<str>) -> http.Response {
+    if !w.admits(authorization) {
+        let refused = http.Response.status(401)
+        if w.basic { refused = (move refused).with_added_header("WWW-Authenticate", "Basic realm=\"${w.path}\", charset=\"UTF-8\"") }
+        if w.bearer { refused = (move refused).with_added_header("WWW-Authenticate", "Bearer realm=\"${w.path}\"") }
+        return refused
+    }
+    match w.endpoint_at(method, path) {
+        .Some(i) => {
+            let e = w.endpoints[i]
+            http.Response.text(e.status, e.body.clone()).with_content_type(e.content_type)
+        }
+        .None => http.Response.text(200, "OK\n")
+    }
+}

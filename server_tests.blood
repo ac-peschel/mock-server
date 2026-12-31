@@ -1,5 +1,10 @@
 namespace mock_server
 
+priv layer NoClipboard: Clipboard {
+    fn read() -> Option<str> { .None }
+    fn write(_text: str) {}
+}
+
 test "ports are read from text" {
     assert parse_port("8080") == .Some(8080u16)
     assert parse_port(" 1 ") == .Some(1u16)
@@ -12,22 +17,29 @@ test "ports are read from text" {
     assert parse_port("99999999999999999999999") == .None
 }
 
+/// Sends one request to the server's handler, without a socket.
+priv fn send(workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Channel<Request>, method: http.Method, target: str, headers: str = "", body: str = "") -> http.Response needs { std.sys.Clock } {
+    provide { CatchAll(workspaces, seen) } { http.call(method, target, headers, body) }
+}
+
 test "every method and path gets 200 and is passed on whole" {
     provide { std.sys.Clock.Fixed } {
         let seen = std.sync.Channel.new<Request>(0)
         defer std.sync.Channel.release(move seen)
-        provide { CatchAll(seen) } {
-            assert http.call(.Get, "/").status == 200
-            assert http.call(.Post, "/a/b?x=1", "X-Test: yes", "{}").status == 200
-            assert http.call(.Delete, "/health").status == 200
-            assert http.call(.Options, "/x").status == 200
-        }
+        let none = std.sync.Mutex.new<Vec<Workspace>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move none) }
+        assert send(none, seen, .Get, "/").status == 200
+        assert send(none, seen, .Post, "/a/b?x=1", "X-Test: yes", "{}").status == 200
+        assert send(none, seen, .Delete, "/health").status == 200
+        assert send(none, seen, .Options, "/x").status == 200
         assert seen.recv()?.target == "/"
         let post = seen.recv()?
         assert post.method == "POST"
         assert post.target == "/a/b?x=1"
         assert printable(post.headers).contains("X-Test: yes")
         assert printable(post.body) == "{}"
+        assert post.status == 200
+        assert post.workspace is .None
         assert seen.recv()?.method == "DELETE"
         assert seen.recv()?.method == "OPTIONS"
     }
@@ -46,25 +58,25 @@ priv fn is_answering(port: u16) -> bool needs { std.sys.Net } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn wait_until_stopped(mut s: State, control: Control, mut log: RequestLog) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn wait_until_stopped(mut s: State, control: Control, mut store: Store) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Clipboard } {
     let cmds = ui.Cmds.new<Msg>()
     for _ in 0..100 {
-        on(mut s, Msg.Poll, mut cmds, control, mut log)
+        on(mut s, Msg.Poll, mut cmds, control, mut store)
         if s.status == .Stopped { return }
         std.tasks.sleep(std.time.millis(20)) ?? return
     }
 }
 
 test "the button starts, stops and restarts a real server" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoClipboard } {
         // Ask the OS for a free port.
         let (probe, probe_handle) = bind(0)?
         let port = probe.port()
         probe.close()
         probe_handle.release()
 
-        let log = RequestLog.in_memory()?
-        defer log.close()
+        let store = Store.in_memory()?
+        defer store.close()
         let control = Control.new()
         defer control.release()
         let s = State.new()
@@ -72,9 +84,9 @@ test "the button starts, stops and restarts a real server" {
         s.port.set("$port")
         let cmds = ui.Cmds.new<Msg>()
         scope {
-            let worker = fork { run_servers(control.jobs, control.seen) }
+            let worker = fork { run_servers(control.jobs, control.workspaces, control.seen) }
             for round in 1..=2u64 {
-                on(mut s, Msg.Toggle, mut cmds, control, mut log)
+                on(mut s, Msg.Toggle, mut cmds, control, mut store)
                 assert s.status == .Running { port }
                 assert s.port.read_only
                 assert is_answering(port)
@@ -82,12 +94,12 @@ test "the button starts, stops and restarts a real server" {
                 // A second window can't take the same port.
                 let other = State.new()
                 other.port.set("$port")
-                on(mut other, Msg.Toggle, mut cmds, control, mut log)
+                on(mut other, Msg.Toggle, mut cmds, control, mut store)
                 assert other.status is .Failed { .. }
 
-                on(mut s, Msg.Toggle, mut cmds, control, mut log)
+                on(mut s, Msg.Toggle, mut cmds, control, mut store)
                 assert s.status == .Stopping
-                wait_until_stopped(mut s, control, mut log)
+                wait_until_stopped(mut s, control, mut store)
                 assert s.status == .Stopped
                 assert !s.port.read_only
                 assert !is_answering(port)
@@ -103,33 +115,33 @@ test "the button starts, stops and restarts a real server" {
 }
 
 test "an invalid port is refused" {
-    provide { std.sys.Host } {
-        let log = RequestLog.in_memory()?
-        defer log.close()
+    provide { std.sys.Host, NoClipboard } {
+        let store = Store.in_memory()?
+        defer store.close()
         let control = Control.new()
         defer control.release()
         let s = State.new()
         s.port.set("99999")
         let cmds = ui.Cmds.new<Msg>()
-        on(mut s, Msg.Toggle, mut cmds, control, mut log)
+        on(mut s, Msg.Toggle, mut cmds, control, mut store)
         assert s.status is .Failed { .. }
         assert cmds.is_empty()
     }
 }
 
 test "the port can be edited only while no server is running" {
-    provide { std.sys.Host } {
-        let log = RequestLog.in_memory()?
-        defer log.close()
+    provide { std.sys.Host, NoClipboard } {
+        let store = Store.in_memory()?
+        defer store.close()
         let control = Control.new()
         defer control.release()
         let s = State.new()
         let cmds = ui.Cmds.new<Msg>()
         s.port.select_all()
-        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "9123" } }, mut cmds, control, mut log)
+        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "9123" } }, mut cmds, control, mut store)
         assert s.port.value == "9123"
         s.status = .Running { port: 9123 }
-        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "7000" } }, mut cmds, control, mut log)
+        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "7000" } }, mut cmds, control, mut store)
         assert s.port.value == "9123"
     }
 }
@@ -141,17 +153,17 @@ test "the log survives reopening and lists the newest first" {
         let path = std.path.join(dir.path(), "requests.db")
         let requests: Vec<Request> = []
         for i in 0..3u64 {
-            requests.push(Request { at: std.time.Timestamp { ns: i.to_i64() }, method: "PUT", target: "/$i", headers: std.bytes.of_str("A: ä\r\n"), body: [0, 255, 10] })
+            requests.push(Request { at: std.time.Timestamp { ns: i.to_i64() }, method: "PUT", target: "/$i", headers: std.bytes.of_str("A: ä\r\n"), body: [0, 255, 10], status: 200, workspace: .None })
         }
         {
-            let log = RequestLog.open(path)?
-            defer log.close()
-            log.add(requests)?
+            let store = Store.open(path)?
+            defer store.close()
+            store.add(requests)?
         }
 
-        let again = RequestLog.open(path)?
+        let again = Store.open(path)?
         defer again.close()
-        let newest = again.newest(2)?
+        let newest = again.newest(.None, 2)?
         assert newest.len() == 2
         assert newest[0].target == "/2"
         assert newest[1].target == "/1"

@@ -1,21 +1,33 @@
 /// The mock HTTP server: it accepts and records every request, and runs on a background task.
 namespace mock_server
 
-/// Answers every method and path with 200 and passes the request on to `seen`.
-pub layer CatchAll(seen: std.sync.Channel<Request>): http.App needs { std.sys.Clock } {
+/// Answers as the workspace that owns the path says, or with a plain 200 outside of all
+/// workspaces, and passes each request on to `seen`.
+pub layer CatchAll(workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Channel<Request>): http.App needs { std.sys.Clock } {
     // No routes: `handle` also gets the requests that match none.
     fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
 
     fn handle(mut req: http.Request) -> http.Response {
+        let method = http.method_name(req.method())
+        let path = std.text.from_utf8_lossy(req.path())
+        let authorization = req.header("Authorization")
+        let (workspace, response): (Option<i64>, http.Response) = workspaces.with { list =>
+            match workspace_at(list, path) {
+                .Some(i) => (.Some(list[i].id), list[i].reply(method, path, authorization))
+                .None => (.None, http.Response.text(200, "OK\n"))
+            }
+        }
         let target = req.head.target
         let _ = seen.send(Request {
             at: std.sys.Clock.wall()
-            method: http.method_name(req.method())
+            method
             target: http.text(req.rx.view_of(), target.off.to_u64(), target.off.to_u64() + target.len.to_u64()) ?? ""
             headers: span_bytes(req, req.head.headers)
             body: req.body_bytes().to_vec()
+            status: response.status
+            workspace
         })
-        http.Response.text(200, "OK\n")
+        response
     }
 }
 
@@ -38,8 +50,8 @@ pub fn bind(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.
 }
 
 /// Runs each server sent through `jobs` until it is shut down; returns once `jobs` is closed.
-pub fn run_servers(jobs: std.sync.Channel<http.BoundServer>, seen: std.sync.Channel<Request>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    provide { CatchAll(seen), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+pub fn run_servers(jobs: std.sync.Channel<http.BoundServer>, workspaces: std.sync.Mutex<Vec<Workspace>>, seen: std.sync.Channel<Request>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { CatchAll(workspaces, seen), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         while true {
             let next = try jobs.recv()
             match move next {

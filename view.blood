@@ -1,0 +1,252 @@
+/// Draws the window.
+namespace mock_server
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let page = v.style(ui.Style { pad: ui.Insets.xy(16.0, 16.0), bg: .Some(theme.bg), color: .Some(theme.text) })
+    v.col("page", ui.Box { h: .Fill, gap: 12.0, style: page }) { mut v =>
+        draw_controls(s, mut v)
+        if s.log_problem != "" {
+            v.text("log_problem", s.log_problem, v.style(ui.Style { color: .Some(theme.accent) }))
+        }
+        v.row("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            if !s.workspaces.is_empty() { draw_sidebar(s, mut v) }
+            v.col("content", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                if s.page is .NewWorkspace || s.open is .Some(_) { draw_header(s, mut v) }
+                match s.page {
+                    .Requests => v.row("log", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                        draw_list(s, mut v)
+                        draw_details(s, mut v)
+                    }
+                    .Endpoints => v.row("endpoints", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                        draw_endpoints(s, mut v)
+                        draw_endpoint_form(s, mut v)
+                    }
+                    .Settings | .NewWorkspace => draw_settings(s, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_controls(s: State, mut v: ui.View<Msg>) {
+    let active = s.status.is_active()
+    let theme = ui.Theme.dark()
+    v.row("controls", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.text("port_label", "Port", v.style(ui.Style { color: .Some(theme.subtle) }))
+        v.row("port_box", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
+            ui.kit.field(mut v, "port", "Port", s.port, .Dark, { move change => Msg.PortEdited { change } })
+        }
+        v.row("toggle_box", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v =>
+            ui.kit.button(mut v, "toggle", if active { "Stop" } else { "Start" }, .{
+                kind: if active { .Danger } else { .Primary }
+                fill: true
+                disabled: s.status is .Stopping
+            }, .Dark, Msg.Toggle)
+        }
+        v.text("status", s.status.text(), v.style(ui.Style { color: .Some(theme.text) }))
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        ui.kit.button(mut v, "new_workspace", "+ Workspace", .{}, .Dark, Msg.NewWorkspace)
+    }
+}
+
+priv fn draw_list(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.xy(6.0, 6.0) })
+    let hover = ui.Color.over_srgb(theme.surface, theme.text, 0.06)
+    let plain = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, hover_bg: .Some(hover), clip_children: true })
+    let chosen = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, bg: .Some(ui.Color.over_srgb(theme.surface, theme.text, 0.14)), clip_children: true })
+    let dim = v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let bold = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let line = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let selected: i64 = if s.selected is .Some(sel) { sel.id } else { 0 }
+    v.scroll("list", ui.Box { w: .Fixed(500.0), h: .Fill, gap: 2.0, style: panel }) { mut v =>
+        if s.rows.is_empty() { v.text("empty", "Noch keine Requests", dim) }
+        for row in s.rows {
+            let id = row.summary.id
+            v.row_ix(id.to_u64(), ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 30.0 }, style: if id == selected { chosen } else { plain } }) { mut v =>
+                v.on_click(.Select { id })
+                v.text_box("time", row.time, .Fixed { pt: 170.0 }, .Hug, dim)
+                v.text_box("status", status_text(row.summary.status), .Fixed(26.0), .Hug, dim)
+                v.text_box("method", row.summary.method, .Fixed { pt: 66.0 }, .Hug, bold)
+                v.text_box("target", row.summary.target, .Fill, .Fixed { pt: 18.0 }, line)
+            }
+        }
+        if s.rows.len() >= s.limit { v.button("older", "Ältere anzeigen", .ShowOlder) }
+    }
+}
+
+priv fn draw_details(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let title = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let dim = v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let mono = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    v.scroll("details", ui.Box { h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        match s.selected {
+            .None => v.text("hint", "Request auswählen, um Details zu sehen", dim)
+            .Some(sel) => {
+                let r = sel.request
+                v.text("title", "${r.method} ${r.target}", title)
+                v.text("time", "${sel.time} · Antwort ${status_text(r.status)}", dim)
+                v.text("headers_label", "Header", dim)
+                v.text_box("headers", printable(r.headers), .Fill, .Hug, mono)
+                v.text("body_label", "Body (${r.body.len()} Bytes)", dim)
+                v.text_box("body", printable(r.body), .Fill, .Hug, mono)
+            }
+        }
+    }
+}
+
+/// The status a request got; requests logged before statuses were have none.
+priv fn status_text(status: u16) -> str { if status == 0 { "–" } else { "$status" } }
+
+@derive(Copy)
+priv struct RowStyles { plain: ui.StyleId, chosen: ui.StyleId, name: ui.StyleId, dim: ui.StyleId }
+
+/// Styles for rows to pick from, on a panel.
+priv fn row_styles(mut v: ui.View<Msg>) -> RowStyles {
+    let theme = ui.Theme.dark()
+    let row = ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, clip_children: true }
+    RowStyles {
+        plain: v.style(ui.Style { hover_bg: .Some(ui.Color.over_srgb(theme.surface, theme.text, 0.06)), ..row })
+        chosen: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.surface, theme.text, 0.14)), ..row })
+        name: v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+        dim: v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    }
+}
+
+priv fn panel_style(mut v: ui.View<Msg>, x: f32, y: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Theme.dark().surface), radius: 8.0, pad: ui.Insets.xy(x, y) })
+}
+
+priv fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
+    let st = row_styles(mut v)
+    let panel = panel_style(mut v, 6.0, 6.0)
+    let shown = if s.page is .NewWorkspace { Option<i64>.Some(0) } else { s.open }
+    v.scroll("workspaces", ui.Box { w: .Fixed(180.0), h: .Fill, gap: 2.0, style: panel }) { mut v =>
+        for w in s.workspaces {
+            let id = w.id
+            v.col_ix(id.to_u64(), ui.Box { gap: 2.0, style: if shown == .Some(id) { st.chosen } else { st.plain } }) { mut v =>
+                v.on_click(.OpenWorkspace { id: .Some(id) })
+                v.text("name", w.name, st.name)
+                v.text("path", w.path, st.dim)
+            }
+        }
+        v.col("others", ui.Box { style: if shown is .None { st.chosen } else { st.plain } }) { mut v =>
+            v.on_click(.OpenWorkspace { id: .None })
+            v.text("name", "Andere", st.name)
+        }
+    }
+}
+
+/// The open workspace's name and pages.
+priv fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { color: .Some(ui.Theme.dark().text), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    v.row("header", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        if s.page is .NewWorkspace {
+            v.text("title", "Neuer Workspace", title)
+            return
+        }
+        for w in s.workspaces { if s.open == .Some(w.id) { v.text("title", w.name, title) } }
+        let pages = [Page.Requests, Page.Endpoints, Page.Settings]
+        let active: u64 = match s.page { .Endpoints => 1, .Settings => 2, _ => 0 }
+        ui.kit.tabs(mut v, "pages", ["Requests", "Endpunkte", "Einstellungen"], active, .Pill, .Dark, { i => Msg.ShowPage { page: pages[i] } })
+    }
+}
+
+/// A labelled text field.
+priv fn input(mut v: ui.View<Msg>, key: str, label: str, value: str, field: Field) {
+    let theme = ui.Theme.dark()
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text("label", label, v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+        let st = v.style(ui.Style {
+            pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, bg: .Some(theme.bg), color: .Some(theme.text)
+            border_w: 1.0, border: .Some(theme.border), focus_for: v.scope_id().child("input")
+        })
+        v.field("input", label, value, .{ style: st }, { move value => Msg.Edit { field, value } })
+    }
+}
+
+/// Save and, for something stored, delete; above them why saving failed.
+priv fn draw_form_buttons(s: State, mut v: ui.View<Msg>, stored: bool, move save: Msg, move delete: Msg) {
+    if s.form_problem != "" {
+        v.text("problem", s.form_problem, v.style(ui.Style { color: .Some(ui.Theme.dark().accent) }))
+    }
+    v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+        ui.kit.button(mut v, "save", "Speichern", .{ kind: .Primary }, .Dark, move save)
+        if stored {
+            ui.kit.button(mut v, "delete", if s.confirm_delete { "Wirklich löschen?" } else { "Löschen" }, .{ kind: .Danger }, .Dark, move delete)
+        }
+        if s.page is .NewWorkspace { ui.kit.button(mut v, "cancel", "Abbrechen", .{}, .Dark, Msg.OpenWorkspace { id: s.open }) }
+    }
+}
+
+priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
+    let w = s.settings
+    let dim = row_styles(mut v).dim
+    let panel = panel_style(mut v, 16.0, 14.0)
+    v.scroll("settings", ui.Box { h: .Fill, style: panel }) { mut v =>
+        v.col("form", ui.Box { w: .Fixed(420.0), gap: 12.0 }) { mut v =>
+            input(mut v, "name", "Name", w.name, .Name)
+            input(mut v, "path", "Pfad, z. B. /ws1", w.path, .Path)
+            ui.kit.switch(mut v, "basic", "Basic Auth", w.basic, Msg.ToggleBasic, .Dark)
+            if w.basic {
+                input(mut v, "user", "Benutzer", w.user, .User)
+                input(mut v, "password", "Passwort", w.password, .Password)
+            }
+            ui.kit.switch(mut v, "bearer", "Bearer Token", w.bearer, Msg.ToggleBearer, .Dark)
+            if w.bearer { input(mut v, "token", "Token", w.token, .Token) }
+            if w.basic && w.bearer { v.text("either", "Eine der beiden Anmeldungen genügt.", dim) }
+            draw_form_buttons(s, mut v, w.id != 0, .SaveWorkspace, .DeleteWorkspace)
+        }
+    }
+}
+
+priv fn draw_endpoints(s: State, mut v: ui.View<Msg>) {
+    let st = row_styles(mut v)
+    let panel = panel_style(mut v, 6.0, 6.0)
+    let shown: i64 = if s.form_open { s.form.id } else { -1 }
+    v.scroll("list", ui.Box { w: .Fixed(260.0), h: .Fill, gap: 2.0, style: panel }) { mut v =>
+        ui.kit.button(mut v, "new", "+ Endpunkt", .{ fill: true }, .Dark, .OpenEndpoint { id: 0 })
+        for w in s.workspaces {
+            if s.open == .Some(w.id) {
+                for e in w.endpoints {
+                    let id = e.id
+                    v.row_ix(id.to_u64(), ui.Box { gap: 10.0, align: .Center, h: .Fixed(30.0), style: if id == shown { st.chosen } else { st.plain } }) { mut v =>
+                        v.on_click(.OpenEndpoint { id })
+                        v.text_box("method", if e.method == "" { "Alle" } else { e.method }, .Fixed(60.0), .Hug, st.name)
+                        v.text_box("path", e.path, .Fill, .Fixed(18.0), st.dim)
+                        v.text_box("status", "${e.status}", .Fixed(26.0), .Hug, st.dim)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The methods an endpoint can be for; "" is all of them.
+priv const METHODS: [str; 8] = ["", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+priv fn draw_endpoint_form(s: State, mut v: ui.View<Msg>) {
+    let dim = row_styles(mut v).dim
+    let panel = panel_style(mut v, 16.0, 14.0)
+    v.scroll("form", ui.Box { h: .Fill, gap: 12.0, style: panel }) { mut v =>
+        if !s.form_open {
+            v.text("hint", "Endpunkte antworten auf ihrem Pfad mit einer festen Antwort. Alle anderen Requests bekommen 200 OK.", dim)
+            return
+        }
+        let form = s.form
+        let active: u64 = 0
+        for i in 0..METHODS.len() { if METHODS[i] == form.method { active = i } }
+        ui.kit.tabs(mut v, "method", ["Alle", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"], active, .Pill, .Dark, { i => Msg.PickMethod { method: METHODS[i].clone() } })
+        input(mut v, "path", "Pfad im Workspace, z. B. /users", form.path, .EndpointPath)
+        v.row("answer", ui.Box { gap: 12.0 }) { mut v =>
+            v.col("status_box", ui.Box { w: .Fixed(90.0) }) { mut v => input(mut v, "status", "Status", form.status, .EndpointStatus) }
+            input(mut v, "type", "Content-Type", form.content_type, .EndpointType)
+        }
+        v.text("body_label", "Body", dim)
+        draw_text_area(form.body, mut v, "body", { move event, advance => Msg.BodyInput { event, advance } })
+        draw_form_buttons(s, mut v, form.id != 0, .SaveEndpoint, .DeleteEndpoint)
+    }
+}

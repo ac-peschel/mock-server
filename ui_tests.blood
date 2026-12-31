@@ -1,0 +1,173 @@
+/// The forms and the text area, driven by messages and inputs as the window sends them.
+namespace mock_server
+
+priv layer Pasting(text: str): Clipboard {
+    fn read() -> Option<str> { .Some(text.clone()) }
+    fn write(_text: str) {}
+}
+
+priv fn event(move kind: ui.InputKind) -> ui.InputEvent {
+    ui.InputEvent { kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods: ui.Mods {}, time_ns: 0 }
+}
+
+priv fn typed(text: str) -> ui.InputEvent { event(.Text { text: text.clone() }) }
+
+priv fn key(k: ui.KeyIn) -> ui.InputEvent { event(.Key { key: k, repeat: false }) }
+
+test "the text area edits several lines" {
+    provide { Pasting("p\r\nq") } {
+        let a = TextArea.new("")
+        a.input(typed("aü"), 7.0)
+        a.input(key(.Enter), 7.0)
+        a.input(typed("bcd"), 7.0)
+        assert a.text() == "aü\nbcd"
+        // Up keeps the column as far as the line goes.
+        a.input(key(.Up), 7.0)
+        a.input(typed("!"), 7.0)
+        assert a.text() == "aü!\nbcd"
+        a.input(key(.Backspace), 7.0)
+        a.input(key(.Backspace), 7.0)
+        assert a.text() == "a\nbcd"
+        a.input(key(.Down), 7.0)
+        a.input(key(.Delete), 7.0)
+        assert a.text() == "a\nbd"
+        a.input(ui.InputEvent { mods: ui.Mods { cmd: true }, ..key(.Char { ch: 'z' }) }, 7.0)
+        assert a.text() == "a\nbcd"
+        a.selection = ui.doc.Selection { anchor: 0, caret: a.doc.len() }
+        a.input(ui.InputEvent { mods: ui.Mods { cmd: true }, ..key(.Char { ch: 'v' }) }, 7.0)
+        assert a.text() == "p\nq"
+    }
+}
+
+test "long lines wrap without changing the text" {
+    let text: str = "x".repeat(150)
+    let lines = lines_of(text)
+    assert lines.len() == 3
+    assert lines[2].end == 150
+    assert TextArea.new(text).text() == text
+}
+
+test "a workspace and an endpoint are made, used and deleted through the forms" {
+    provide { std.sys.Host, Pasting("") } {
+        let store = Store.in_memory()?
+        defer store.close()
+        let control = Control.new()
+        defer control.release()
+        let s = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+
+        on(mut s, .NewWorkspace, mut cmds, control, mut store)
+        on(mut s, .SaveWorkspace, mut cmds, control, mut store)
+        assert s.form_problem != ""
+        on(mut s, .Edit { field: .Name, value: "Eins" }, mut cmds, control, mut store)
+        on(mut s, .Edit { field: .Path, value: "ws1/" }, mut cmds, control, mut store)
+        on(mut s, .SaveWorkspace, mut cmds, control, mut store)
+        assert s.form_problem == ""
+        assert s.workspaces.len() == 1
+        assert s.workspaces[0].path == "/ws1"
+        assert s.open == .Some(s.workspaces[0].id)
+
+        // The same path again is refused, and cancelling goes back.
+        on(mut s, .NewWorkspace, mut cmds, control, mut store)
+        on(mut s, .Edit { field: .Name, value: "Zwei" }, mut cmds, control, mut store)
+        on(mut s, .Edit { field: .Path, value: "/ws1" }, mut cmds, control, mut store)
+        on(mut s, .SaveWorkspace, mut cmds, control, mut store)
+        assert s.form_problem.contains("/ws1")
+        on(mut s, .OpenWorkspace { id: s.open }, mut cmds, control, mut store)
+        assert s.page == .Requests
+
+        // A bearer token is needed once the kind is on.
+        on(mut s, .ShowPage { page: .Settings }, mut cmds, control, mut store)
+        on(mut s, .ToggleBearer, mut cmds, control, mut store)
+        on(mut s, .SaveWorkspace, mut cmds, control, mut store)
+        assert s.form_problem != ""
+        on(mut s, .Edit { field: .Token, value: " t " }, mut cmds, control, mut store)
+        on(mut s, .SaveWorkspace, mut cmds, control, mut store)
+        assert s.form_problem == ""
+
+        on(mut s, .OpenEndpoint { id: 0 }, mut cmds, control, mut store)
+        on(mut s, .PickMethod { method: "GET" }, mut cmds, control, mut store)
+        on(mut s, .Edit { field: .EndpointPath, value: "/a" }, mut cmds, control, mut store)
+        on(mut s, .Edit { field: .EndpointStatus, value: "199" }, mut cmds, control, mut store)
+        on(mut s, .BodyInput { event: typed("hallo"), advance: 7.0 }, mut cmds, control, mut store)
+        on(mut s, .SaveEndpoint, mut cmds, control, mut store)
+        assert s.form_problem != ""
+        on(mut s, .Edit { field: .EndpointStatus, value: "201" }, mut cmds, control, mut store)
+        on(mut s, .SaveEndpoint, mut cmds, control, mut store)
+        assert s.form_problem == ""
+
+        // The server sees each change at once.
+        let seen = control.workspaces.with { list => list[0].reply("GET", "/ws1/a", .Some("Bearer t")) }
+        assert seen.status == 201
+        assert seen.body is .Text(t) && t == "hallo"
+        assert control.workspaces.with { list => list[0].reply("GET", "/ws1/a", .None).status } == 401
+
+        let id = s.workspaces[0].endpoints[0].id
+        on(mut s, .OpenEndpoint { id }, mut cmds, control, mut store)
+        assert s.form.body.text() == "hallo"
+        on(mut s, .DeleteEndpoint, mut cmds, control, mut store)
+        assert s.workspaces[0].endpoints.len() == 1
+        on(mut s, .DeleteEndpoint, mut cmds, control, mut store)
+        assert s.workspaces[0].endpoints.is_empty()
+
+        on(mut s, .ShowPage { page: .Settings }, mut cmds, control, mut store)
+        on(mut s, .DeleteWorkspace, mut cmds, control, mut store)
+        assert s.workspaces.len() == 1
+        on(mut s, .DeleteWorkspace, mut cmds, control, mut store)
+        assert s.workspaces.is_empty()
+        assert s.open is .None
+        assert control.workspaces.with { list => list.is_empty() }
+        assert s.log_problem == ""
+    }
+}
+
+/// Sends one input to the window, then handles the messages it causes.
+priv fn press(mut w: ui.Scene<Msg>, mut s: State, input: ui.Input, control: Control, mut store: Store) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, Clipboard } {
+    let sent = Sent { state: s.clone() }
+    w.input_with(mut sent, input, { sent, mut v => draw(sent.state, mut v) }, { mut sent, move msg, move next =>
+        sent.messages.push(move msg)
+        next
+    })
+    let cmds = ui.Cmds.new<Msg>()
+    for msg in move sent.messages { on(mut s, move msg, mut cmds, control, mut store) }
+}
+
+priv struct Sent {
+    state: State
+    messages: Vec<Msg> = []
+}
+
+test "every page draws, and the body takes typed text" {
+    provide { std.sys.Host, Pasting("") } {
+        let store = Store.in_memory()?
+        defer store.close()
+        let id = store.save_workspace(Workspace { name: "Eins", path: "/ws1", basic: true, bearer: true, user: "u", token: "t" })?
+        store.save_endpoint(id, Endpoint { path: "/a", body: "alt" })?
+        store.add([Request { at: std.time.Timestamp { ns: 1 }, method: "GET", target: "/ws1/a", headers: [], body: [], status: 200, workspace: .Some(id) }])?
+        let control = Control.new()
+        defer control.release()
+        let s = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+        load_workspaces(mut s, control, mut store)?
+        let shell = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(256, 1200.0, 720.0)
+        defer w.close()
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let request = store.newest(.Some(id), 1)?[0].id
+        let messages: Vec<Msg> = [Msg.OpenWorkspace { id: .Some(id) }, Msg.Select { id: request }, Msg.NewWorkspace, Msg.ShowPage { page: .Settings }, Msg.ShowPage { page: .Endpoints }, Msg.OpenEndpoint { id: store.workspaces()?[0].endpoints[0].id }]
+        for msg in move messages {
+            on(mut s, move msg, mut cmds, control, mut store)
+            w.invalidate()
+            let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        }
+        for _ in 0..40 {
+            if s.form.body.focused { break }
+            press(mut w, mut s, .Key { key: .Tab }, control, mut store)
+            let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+        }
+        assert s.form.body.focused
+        press(mut w, mut s, .Commit { text: "neu " }, control, mut store)
+        assert s.form.body.text() == "neu alt"
+        assert s.log_problem == ""
+    }
+}

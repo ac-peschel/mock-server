@@ -1,4 +1,4 @@
-/// The window: starts and stops the mock server, and shows the requests it has logged.
+/// The program: what the window knows, and what each message changes. `view.blood` draws it.
 namespace mock_server
 
 priv const DEFAULT_PORT: str = "8080"
@@ -22,8 +22,52 @@ pub enum Msg {
     Toggle
     Select { id: i64 }
     ShowOlder
+    /// Opens a workspace, or "Andere" with `.None`.
+    OpenWorkspace { id: Option<i64> }
+    NewWorkspace
+    ShowPage { page: Page }
+    Edit { field: Field, value: str }
+    ToggleBasic
+    ToggleBearer
+    SaveWorkspace
+    DeleteWorkspace
+    /// Opens an endpoint of the workspace in the form, or a new one with 0.
+    OpenEndpoint { id: i64 }
+    PickMethod { method: str }
+    BodyInput { event: ui.InputEvent, advance: f32 }
+    SaveEndpoint
+    DeleteEndpoint
     /// Logs new requests and checks whether the server has ended; repeats while there is one.
     Poll
+}
+
+/// What the window shows next to the list of workspaces.
+@derive(Copy, Eq, Show)
+pub enum Page { Requests, Endpoints, Settings, NewWorkspace }
+
+/// The text fields of the forms.
+@derive(Copy, Eq)
+pub enum Field { Name, Path, User, Password, Token, EndpointPath, EndpointStatus, EndpointType }
+
+/// An endpoint in the form, as typed.
+pub struct EndpointForm {
+    id: i64
+    method: str
+    path: str
+    status: str
+    content_type: str
+    body: TextArea
+}
+
+priv fn EndpointForm.of(e: Endpoint) -> EndpointForm {
+    EndpointForm {
+        id: e.id
+        method: e.method.clone()
+        path: e.path.clone()
+        status: "${e.status}"
+        content_type: e.content_type.clone()
+        body: TextArea.new(e.body)
+    }
 }
 
 pub struct State {
@@ -32,8 +76,21 @@ pub struct State {
     rows: Vec<Row> = []
     limit: u64 = LIST_STEP
     selected: Option<Selected> = .None
-    /// A problem with the log, or "".
+    /// A problem with the file, or "".
     log_problem: str = ""
+    workspaces: Vec<Workspace> = []
+    /// The open workspace; `.None` is "Andere", or everything while there are no workspaces.
+    open: Option<i64> = .None
+    page: Page = .Requests
+    /// The settings as typed; its endpoints are unused.
+    settings: Workspace = Workspace {}
+    /// The endpoint as typed, while `form_open`.
+    form: EndpointForm
+    form_open: bool = false
+    /// Why the form can't be saved, or "".
+    form_problem: str = ""
+    /// Whether the next press on delete goes through.
+    confirm_delete: bool = false
 }
 
 /// A request in the list, with its local time as text.
@@ -51,13 +108,13 @@ pub struct Selected {
 pub fn State.new() -> State {
     let port = ui.TextField {}
     port.set(DEFAULT_PORT)
-    State { port }
+    State { port, form: EndpointForm.of(Endpoint {}) }
 }
 
 /// Whether a server exists, so the port can't be edited and `Poll` keeps going.
-priv fn Status.is_active(s: Status) -> bool { s is .Running { .. } | .Stopping }
+pub fn Status.is_active(s: Status) -> bool { s is .Running { .. } | .Stopping }
 
-priv fn Status.text(s: Status) -> str {
+pub fn Status.text(s: Status) -> str {
     match s {
         .Stopped => "Gestoppt"
         .Running { port } => "Läuft auf http://127.0.0.1:$port"
@@ -72,6 +129,8 @@ pub struct Control {
     jobs: std.sync.Channel<http.BoundServer>
     /// The latest server's handle until `reap` finds that it has ended.
     current: std.sync.Mutex<Option<http.ServerHandle>>
+    /// What the server answers by; a copy of `State.workspaces`.
+    workspaces: std.sync.Mutex<Vec<Workspace>>
     /// Received requests on their way to the log.
     seen: std.sync.Channel<Request>
 }
@@ -80,12 +139,14 @@ pub fn Control.new() -> Control {
     Control {
         jobs: std.sync.Channel.new<http.BoundServer>(1)
         current: std.sync.Mutex.new<Option<http.ServerHandle>>(.None)
+        workspaces: std.sync.Mutex.new<Vec<Workspace>>([])
         seen: std.sync.Channel.new<Request>(0)
     }
 }
 
 pub fn Control.release(move c: Control) needs { std.sys.Net } {
-    let Control { jobs, current, seen } = move c
+    let Control { jobs, current, workspaces, seen } = move c
+    let _ = std.sync.Mutex.into_inner(move workspaces)
     if std.sync.Mutex.into_inner(move current) is .Some(handle) { handle.release() }
     std.sync.Channel.close_drain(move jobs) { move server => server.close() }
     std.sync.Channel.release(move seen)
@@ -129,20 +190,21 @@ priv fn reap(control: Control) -> bool {
 }
 
 /// Moves the requests received so far into the log, and says whether there were any.
-priv fn store_seen(control: Control, mut log: RequestLog) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn store_seen(control: Control, mut store: Store) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let fresh: Vec<Request> = []
     while true {
         let next = control.seen.try_recv()
         if move next is .Ok(request) { fresh.push(move request) } else { break }
     }
     if fresh.is_empty() { return false }
-    log.add(fresh)?
+    store.add(fresh)?
     true
 }
 
-priv fn reload(mut s: State, mut log: RequestLog) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+/// Reads the requests of the open workspace again.
+priv fn reload(mut s: State, mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let rows: Vec<Row> = []
-    for summary in move log.newest(s.limit)? {
+    for summary in move store.newest(s.open, s.limit)? {
         let time = local_time(summary.at)
         rows.push(Row { summary, time })
     }
@@ -174,88 +236,101 @@ priv fn is_binary(bytes: [u8]) -> bool {
     false
 }
 
-pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let theme = ui.Theme.dark()
-    let page = v.style(ui.Style { pad: ui.Insets.xy(16.0, 16.0), bg: .Some(theme.bg), color: .Some(theme.text) })
-    v.col("page", ui.Box { h: .Fill, gap: 12.0, style: page }) { mut v =>
-        draw_controls(s, mut v)
-        if s.log_problem != "" {
-            v.text("log_problem", s.log_problem, v.style(ui.Style { color: .Some(theme.accent) }))
-        }
-        v.row("log", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-            draw_list(s, mut v)
-            draw_details(s, mut v)
-        }
+/// Reads the workspaces again and has the server answer by them from now on.
+priv fn load_workspaces(mut s: State, control: Control, mut store: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.workspaces = store.workspaces()?
+    let copy = s.workspaces.clone()
+    control.workspaces.with { mut list => list = move copy }
+}
+
+/// The open workspace, if there is one.
+priv fn State.current(s: State) -> Option<Workspace> {
+    for w in s.workspaces { if s.open == .Some(w.id) { return .Some(w.clone()) } }
+    .None
+}
+
+/// Shows `page` with its form as stored.
+priv fn show_page(mut s: State, page: Page) {
+    s.page = page
+    s.settings = if page is .NewWorkspace { Workspace {} } else { s.current() ?? Workspace {} }
+    s.form_open = false
+    s.form_problem = ""
+    s.confirm_delete = false
+}
+
+priv fn open_workspace(mut s: State, id: Option<i64>, mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    s.open = id
+    s.selected = .None
+    s.limit = LIST_STEP
+    show_page(mut s, .Requests)
+    reload(mut s, mut store)?
+}
+
+priv fn edit(mut s: State, field: Field, move value: str) {
+    s.form_problem = ""
+    match field {
+        .Name => s.settings.name = move value
+        .Path => s.settings.path = move value
+        .User => s.settings.user = move value
+        .Password => s.settings.password = move value
+        .Token => s.settings.token = move value
+        .EndpointPath => s.form.path = move value
+        .EndpointStatus => s.form.status = move value
+        .EndpointType => s.form.content_type = move value
     }
 }
 
-priv fn draw_controls(s: State, mut v: ui.View<Msg>) {
-    let active = s.status.is_active()
-    let theme = ui.Theme.dark()
-    v.row("controls", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        v.text("port_label", "Port", v.style(ui.Style { color: .Some(theme.subtle) }))
-        v.row("port_box", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
-            ui.kit.field(mut v, "port", "Port", s.port, .Dark, { move change => Msg.PortEdited { change } })
+priv fn save_workspace(mut s: State, control: Control, mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let w = s.settings.clone()
+    w.name = w.name.trim().clone()
+    w.path = clean_path(w.path) ?? ""
+    s.form_problem = if w.name == "" { "Bitte einen Namen eingeben." }
+        else if w.path == "" || w.path == "/" { "Der Pfad muss wie /ws1 aussehen, ohne Leerzeichen, Umlaute, ? und #." }
+        else if w.basic && w.user.contains(":") { "Der Benutzer darf keinen Doppelpunkt enthalten." }
+        else if w.basic && w.user == "" { "Bitte einen Benutzer für Basic Auth eingeben." }
+        else if w.bearer && w.token.trim() == "" { "Bitte ein Token eingeben." }
+        else { "" }
+    if s.form_problem != "" { return }
+    w.token = w.token.trim().clone()
+    match (try store.save_workspace(w)) {
+        .Ok(id) => {
+            load_workspaces(mut s, control, mut store)?
+            if w.id == 0 { open_workspace(mut s, .Some(id), mut store)? } else { show_page(mut s, .Settings) }
         }
-        v.row("toggle_box", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v =>
-            ui.kit.button(mut v, "toggle", if active { "Stop" } else { "Start" }, .{
-                kind: if active { .Danger } else { .Primary }
-                fill: true
-                disabled: s.status is .Stopping
-            }, .Dark, Msg.Toggle)
-        }
-        v.text("status", s.status.text(), v.style(ui.Style { color: .Some(theme.text) }))
+        .Err(.Constraint) => s.form_problem = "Den Pfad ${w.path} hat schon ein anderer Workspace."
+        .Err(e) => fail e
     }
 }
 
-priv fn draw_list(s: State, mut v: ui.View<Msg>) {
-    let theme = ui.Theme.dark()
-    let panel = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.xy(6.0, 6.0) })
-    let hover = ui.Color.over_srgb(theme.surface, theme.text, 0.06)
-    let plain = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, hover_bg: .Some(hover), clip_children: true })
-    let chosen = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 5.0, bg: .Some(ui.Color.over_srgb(theme.surface, theme.text, 0.14)), clip_children: true })
-    let dim = v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
-    let bold = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
-    let line = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
-    let selected: i64 = if s.selected is .Some(sel) { sel.id } else { 0 }
-    v.scroll("list", ui.Box { w: .Fixed { pt: 420.0 }, h: .Fill, gap: 2.0, style: panel }) { mut v =>
-        if s.rows.is_empty() { v.text("empty", "Noch keine Requests", dim) }
-        for row in s.rows {
-            let id = row.summary.id
-            v.row_ix(id.to_u64(), ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 30.0 }, style: if id == selected { chosen } else { plain } }) { mut v =>
-                v.on_click(.Select { id })
-                v.text_box("time", row.time, .Fixed { pt: 175.0 }, .Hug, dim)
-                v.text_box("method", row.summary.method, .Fixed { pt: 66.0 }, .Hug, bold)
-                v.text_box("target", row.summary.target, .Fill, .Fixed { pt: 18.0 }, line)
-            }
+priv fn save_endpoint(mut s: State, control: Control, mut store: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(workspace) = s.open else { return }
+    if !s.form_open { return }
+    let form = s.form
+    let status = std.num.parse_u64(form.status.trim()) ?? 0
+    let e = Endpoint {
+        id: form.id
+        method: form.method.clone()
+        path: clean_path(form.path) ?? ""
+        status: if status >= 200 && status <= 599 { status.to_u16() } else { 0 }
+        content_type: form.content_type.trim().clone()
+        body: form.body.text()
+    }
+    s.form_problem = if e.path == "" { "Der Pfad darf keine Leerzeichen, Umlaute, ? und # enthalten." }
+        else if e.status == 0 { "Der Status muss eine Zahl von 200 bis 599 sein." }
+        else if !http.is_valid_header("Content-Type", e.content_type) || e.content_type == "" { "Bitte einen gültigen Content-Type eingeben, z. B. application/json." }
+        else { "" }
+    if s.form_problem != "" { return }
+    match (try store.save_endpoint(workspace, e)) {
+        .Ok(_) => {
+            load_workspaces(mut s, control, mut store)?
+            show_page(mut s, .Endpoints)
         }
-        if s.rows.len() >= s.limit { v.button("older", "Ältere anzeigen", .ShowOlder) }
+        .Err(.Constraint) => s.form_problem = "Für diese Methode und ${e.path} gibt es schon einen Endpunkt."
+        .Err(err) => fail err
     }
 }
 
-priv fn draw_details(s: State, mut v: ui.View<Msg>) {
-    let theme = ui.Theme.dark()
-    let panel = v.style(ui.Style { bg: .Some(theme.surface), radius: 8.0, pad: ui.Insets.xy(14.0, 12.0) })
-    let title = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
-    let dim = v.style(ui.Style { color: .Some(theme.subtle), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let mono = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_MONO) })
-    v.scroll("details", ui.Box { h: .Fill, gap: 8.0, style: panel }) { mut v =>
-        match s.selected {
-            .None => v.text("hint", "Request auswählen, um Details zu sehen", dim)
-            .Some(sel) => {
-                let r = sel.request
-                v.text("title", "${r.method} ${r.target}", title)
-                v.text("time", sel.time, dim)
-                v.text("headers_label", "Header", dim)
-                v.text_box("headers", printable(r.headers), .Fill, .Hug, mono)
-                v.text("body_label", "Body (${r.body.len()} Bytes)", dim)
-                v.text_box("body", printable(r.body), .Fill, .Hug, mono)
-            }
-        }
-    }
-}
-
-pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control, mut log: RequestLog) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control, mut store: Store) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, Clipboard } {
     try {
         match move msg {
             .PortEdited { change } => if !s.status.is_active() { let _ = s.port.apply_change(change) }
@@ -271,14 +346,41 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control,
                 }
             }
             .Select { id } => {
-                if log.find(id)? is .Some(request) {
+                if store.find(id)? is .Some(request) {
                     let time = local_time(request.at)
                     s.selected = .Some(Selected { id, time, request })
                 }
             }
             .ShowOlder => {
                 s.limit += LIST_STEP
-                reload(mut s, mut log)?
+                reload(mut s, mut store)?
+            }
+            .OpenWorkspace { id } => open_workspace(mut s, id, mut store)?
+            .NewWorkspace => show_page(mut s, .NewWorkspace)
+            .ShowPage { page } => show_page(mut s, page)
+            .Edit { field, value } => edit(mut s, field, move value)
+            .ToggleBasic => s.settings.basic = !s.settings.basic
+            .ToggleBearer => s.settings.bearer = !s.settings.bearer
+            .SaveWorkspace => save_workspace(mut s, control, mut store)?
+            .DeleteWorkspace => if !s.confirm_delete { s.confirm_delete = true } else {
+                store.delete_workspace(s.settings.id)?
+                load_workspaces(mut s, control, mut store)?
+                open_workspace(mut s, .None, mut store)?
+            }
+            .OpenEndpoint { id } => {
+                show_page(mut s, .Endpoints)
+                let found = Endpoint {}
+                if s.current() is .Some(w) { for e in w.endpoints { if e.id == id { found = e.clone() } } }
+                s.form = EndpointForm.of(found)
+                s.form_open = true
+            }
+            .PickMethod { method } => s.form.method = move method
+            .BodyInput { event, advance } => s.form.body.input(event, advance)
+            .SaveEndpoint => save_endpoint(mut s, control, mut store)?
+            .DeleteEndpoint => if !s.confirm_delete { s.confirm_delete = true } else {
+                store.delete_endpoint(s.form.id)?
+                load_workspaces(mut s, control, mut store)?
+                show_page(mut s, .Endpoints)
             }
             .Poll => {
                 // Look for the end first: a server that has ended can't add requests any more.
@@ -287,32 +389,51 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control,
                 } else {
                     s.status = if s.status is .Stopping { .Stopped } else { .Failed { reason: "Server unerwartet beendet" } }
                 }
-                if store_seen(control, mut log)? { reload(mut s, mut log)? }
+                if store_seen(control, mut store)? { reload(mut s, mut store)? }
             }
         }
-    } catch { e => s.log_problem = "Fehler im Request-Log: $e" }
+    } catch { e => s.log_problem = "Fehler in $LOG_PATH: $e" }
     s.port.read_only = s.status.is_active()
+}
+
+/// Runs the window until it is closed. Like `ui.app.run`, but `on` also gets its clipboard.
+priv fn run_window(mut s: State, control: Control, mut store: Store) -> u8 needs { ui.WindowHost, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    let host: u64 = 0
+    while runner.next(mut s,
+        { _s, mut sh => sh.window(ui.app.MAIN, "Mock Server", 1200.0, 720.0) },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds => provide { Clipboard.Window(host) } { on(mut s, move msg, mut cmds, control, mut store) } },
+    ) {
+        if runner.has_open_error(ui.app.MAIN) { return 2 }
+        host = runner.window_handle(ui.app.MAIN)
+    }
+    0
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let s = State.new()
-        let log = try { RequestLog.open(LOG_PATH)? } catch { e => {
-            s.log_problem = "$LOG_PATH lässt sich nicht öffnen ($e), Requests werden nicht gespeichert. Läuft die App schon?"
-            RequestLog.in_memory() ?? return 1
+        let store = try { Store.open(LOG_PATH)? } catch { e => {
+            s.log_problem = "$LOG_PATH lässt sich nicht öffnen ($e), Requests und Workspaces werden nicht gespeichert. Läuft die App schon?"
+            Store.in_memory() ?? return 1
         } }
-        reload(mut s, mut log) catch { e => s.log_problem = "Fehler im Request-Log: $e" }
         let control = Control.new()
+        try {
+            load_workspaces(mut s, control, mut store)?
+            reload(mut s, mut store)?
+        } catch { e => s.log_problem = "Fehler in $LOG_PATH: $e" }
         let code: u8 = 0
         scope {
-            let worker = fork { run_servers(control.jobs, control.seen) }
-            code = ui.app.run("Mock Server", 1000.0, 640.0, move s, draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, control, mut log) })
+            let worker = fork { run_servers(control.jobs, control.workspaces, control.seen) }
+            code = run_window(mut s, control, mut store)
             request_stop(control)
             std.sync.Channel.close(control.jobs)
             worker.join_ok()
         }
-        store_seen(control, mut log) catch { e => { std.sys.Stdio.eprintln("mock_server: last requests not logged: $e"); false } }
-        log.close()
+        store_seen(control, mut store) catch { e => { std.sys.Stdio.eprintln("mock_server: last requests not logged: $e"); false } }
+        store.close()
         control.release()
         code
     }

@@ -1,0 +1,189 @@
+/// The SQLite file with the request log and the workspaces. Only the window uses it.
+namespace mock_server
+
+/// A request as it arrived. `headers` holds the raw header lines, `body` the decoded body.
+pub struct Request {
+    at: std.time.Timestamp
+    method: str
+    target: str
+    headers: Vec<u8>
+    body: Vec<u8>
+    /// The status it was answered with; 0 if it was logged before statuses were.
+    status: u16
+    /// The workspace it belongs to, or `.None` for "Andere".
+    workspace: Option<i64>
+}
+
+/// What the list shows of a logged request.
+pub struct Summary {
+    id: i64
+    at: std.time.Timestamp
+    method: str
+    target: str
+    status: u16
+}
+
+pub struct Store {
+    db: bsqlite.Database
+}
+
+/// Step `i` brings a file from `PRAGMA user_version` `i` to `i + 1`. Only ever add steps.
+priv const MIGRATIONS: [str; 2] = [
+    "CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, at_ns INTEGER NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, headers BLOB NOT NULL, body BLOB NOT NULL)",
+    "ALTER TABLE requests ADD COLUMN status INTEGER NOT NULL DEFAULT 0; ALTER TABLE requests ADD COLUMN workspace_id INTEGER; CREATE INDEX requests_by_workspace ON requests (workspace_id, id); CREATE TABLE workspaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, basic INTEGER NOT NULL, user TEXT NOT NULL, password TEXT NOT NULL, bearer INTEGER NOT NULL, token TEXT NOT NULL); CREATE TABLE endpoints (id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, status INTEGER NOT NULL, content_type TEXT NOT NULL, body TEXT NOT NULL, UNIQUE (workspace_id, method, path))",
+]
+
+priv fn Store.with_schema(move db: bsqlite.Database) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    let store = Store { db }
+    errdefer store.close()
+    let version = store.db.query("PRAGMA user_version")?
+    let done: u64 = if version.cell(0, 0) is .Some(v) { (v.as_i64() ?? 0).to_u64() } else { 0 }
+    for i in done..MIGRATIONS.len() {
+        let _ = store.db.exec("BEGIN; ${MIGRATIONS[i]}; PRAGMA user_version = ${i + 1}; COMMIT")?
+    }
+    store
+}
+
+/// Opens the file at `path`, creating it if needed.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    Store.with_schema(bsqlite.Database.open_rw(path)?)?
+}
+
+/// A store that is gone when the program ends.
+pub fn Store.in_memory() -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    Store.with_schema(bsqlite.Database.open_memory_rw()?)?
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { db } = move store
+    db.close()
+}
+
+/// Stores all of `requests`, or none if one fails.
+pub fn Store.add(mut store: Store, requests: Vec<Request>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction { mut db =>
+        for r in requests {
+            let _ = db.exec_params("INSERT INTO requests (at_ns, method, target, headers, body, status, workspace_id) VALUES (?, ?, ?, ?, ?, ?, (SELECT id FROM workspaces WHERE id = ?))", [
+                .Int(r.at.ns), .Text(std.bytes.of_str(r.method)), .Text(std.bytes.of_str(r.target)), .Blob(r.headers.clone()), .Blob(r.body.clone()),
+                // The workspace may have been deleted since the request came in.
+                .Int(r.status.to_i64()), if r.workspace is .Some(id) { .Int(id) } else { .Null },
+            ])?
+        }
+    }?
+}
+
+/// The newest `limit` requests of `workspace` (`.None`: those of no workspace), newest first.
+pub fn Store.newest(mut store: Store, workspace: Option<i64>, limit: u64) -> Vec<Summary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params("SELECT id, at_ns, method, target, status FROM requests WHERE workspace_id IS ? ORDER BY id DESC LIMIT ?", [
+        if workspace is .Some(id) { .Int(id) } else { .Null }, .Int(limit.to_i64()),
+    ])?
+    let out: Vec<Summary> = []
+    for row in rows.rows {
+        out.push(Summary {
+            id: int_of(row.vals[0])
+            at: std.time.Timestamp { ns: int_of(row.vals[1]) }
+            method: text_of(row.vals[2])
+            target: text_of(row.vals[3])
+            status: int_of(row.vals[4]).to_u16()
+        })
+    }
+    out
+}
+
+/// The whole request `id`, or `.None` if there is none.
+pub fn Store.find(mut store: Store, id: i64) -> Option<Request> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = store.db.query_params("SELECT at_ns, method, target, headers, body, status, workspace_id FROM requests WHERE id = ?", [.Int(id)])?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(Request {
+        at: std.time.Timestamp { ns: int_of(row.vals[0]) }
+        method: text_of(row.vals[1])
+        target: text_of(row.vals[2])
+        headers: blob_of(row.vals[3])
+        body: blob_of(row.vals[4])
+        status: int_of(row.vals[5]).to_u16()
+        workspace: row.vals[6].as_i64()
+    })
+}
+
+/// All workspaces with their endpoints, by name.
+pub fn Store.workspaces(mut store: Store) -> Vec<Workspace> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Workspace> = []
+    for row in store.db.query("SELECT id, name, path, basic, user, password, bearer, token FROM workspaces ORDER BY name COLLATE NOCASE, id")?.rows {
+        out.push(Workspace {
+            id: int_of(row.vals[0])
+            name: text_of(row.vals[1])
+            path: text_of(row.vals[2])
+            basic: int_of(row.vals[3]) != 0
+            user: text_of(row.vals[4])
+            password: text_of(row.vals[5])
+            bearer: int_of(row.vals[6]) != 0
+            token: text_of(row.vals[7])
+        })
+    }
+    for row in store.db.query("SELECT workspace_id, id, method, path, status, content_type, body FROM endpoints ORDER BY path, method")?.rows {
+        for w in mut out {
+            if w.id == int_of(row.vals[0]) {
+                w.endpoints.push(Endpoint {
+                    id: int_of(row.vals[1])
+                    method: text_of(row.vals[2])
+                    path: text_of(row.vals[3])
+                    status: int_of(row.vals[4]).to_u16()
+                    content_type: text_of(row.vals[5])
+                    body: text_of(row.vals[6])
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Stores `w` without its endpoints and returns its id. Fails `Constraint` if its path is taken.
+pub fn Store.save_workspace(mut store: Store, w: Workspace) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let values: Vec<bsqlite.OwnedVal> = [text(w.name), text(w.path), flag(w.basic), text(w.user), text(w.password), flag(w.bearer), text(w.token)]
+    if w.id == 0 {
+        let _ = store.db.exec_params("INSERT INTO workspaces (name, path, basic, user, password, bearer, token) VALUES (?, ?, ?, ?, ?, ?, ?)", values)?
+        return store.db.last_insert_rowid()
+    }
+    values.push(.Int(w.id))
+    let _ = store.db.exec_params("UPDATE workspaces SET name = ?, path = ?, basic = ?, user = ?, password = ?, bearer = ?, token = ? WHERE id = ?", values)?
+    w.id
+}
+
+/// Deletes a workspace and its endpoints; its requests stay, without a workspace.
+pub fn Store.delete_workspace(mut store: Store, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    store.db.transaction { mut db =>
+        let _ = db.exec_params("UPDATE requests SET workspace_id = NULL WHERE workspace_id = ?", [.Int(id)])?
+        let _ = db.exec_params("DELETE FROM endpoints WHERE workspace_id = ?", [.Int(id)])?
+        let _ = db.exec_params("DELETE FROM workspaces WHERE id = ?", [.Int(id)])?
+    }?
+}
+
+/// Stores `e` in workspace `workspace`. Fails `Constraint` if its method and path are taken there.
+pub fn Store.save_endpoint(mut store: Store, workspace: i64, e: Endpoint) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let values: Vec<bsqlite.OwnedVal> = [text(e.method), text(e.path), .Int(e.status.to_i64()), text(e.content_type), text(e.body)]
+    if e.id == 0 {
+        values.push(.Int(workspace))
+        let _ = store.db.exec_params("INSERT INTO endpoints (method, path, status, content_type, body, workspace_id) VALUES (?, ?, ?, ?, ?, ?)", values)?
+    } else {
+        values.push(.Int(e.id))
+        let _ = store.db.exec_params("UPDATE endpoints SET method = ?, path = ?, status = ?, content_type = ?, body = ? WHERE id = ?", values)?
+    }
+}
+
+pub fn Store.delete_endpoint(mut store: Store, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = store.db.exec_params("DELETE FROM endpoints WHERE id = ?", [.Int(id)])?
+}
+
+priv fn text(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+
+priv fn flag(on: bool) -> bsqlite.OwnedVal { .Int(if on { 1 } else { 0 }) }
+
+priv fn int_of(v: bsqlite.OwnedVal) -> i64 { v.as_i64() ?? 0 }
+
+priv fn text_of(v: bsqlite.OwnedVal) -> str {
+    match v.as_str() { .Some(s) => s.clone(), .None => "" }
+}
+
+priv fn blob_of(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v.as_blob() { .Some(b) => b.to_vec(), .None => [] }
+}

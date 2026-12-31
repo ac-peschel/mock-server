@@ -1,0 +1,250 @@
+/// A multi-line text field. `ui.app` doesn't drive `ui`'s own multi-line editor yet, so this one
+/// takes its input through `View.on_input`.
+namespace mock_server
+
+/// Characters per line before it wraps.
+priv const COLUMNS: u64 = 70
+priv const LINE_HEIGHT: f32 = 17.0
+priv const PADDING: f32 = 8.0
+
+pub struct TextArea {
+    doc: ui.doc.Document
+    selection: ui.doc.Selection = ui.doc.Selection {}
+    focused: bool = false
+    dragging: bool = false
+}
+
+/// The system clipboard.
+pub service Clipboard {
+    fn read() -> Option<str>
+    fn write(text: str)
+}
+
+/// The clipboard as seen by the window with this native handle.
+pub layer Clipboard.Window(host: u64): Clipboard needs { ui.WindowHost } {
+    fn read() -> Option<str> { ui.engine.host_clipboard_read(host) }
+    fn write(text: str) { let _ = ui.engine.host_clipboard_write(host, text) }
+}
+
+pub fn TextArea.new(text: str) -> TextArea {
+    TextArea { doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {}) }
+}
+
+pub fn TextArea.text(a: TextArea) -> str { a.doc.to_str() }
+
+/// Replaces the selected text and puts the caret behind the new text.
+pub fn TextArea.insert(mut a: TextArea, text: str) {
+    a.apply(.Replace { selection: a.selection, text: text.replace("\r\n", "\n") })
+}
+
+priv fn TextArea.apply(mut a: TextArea, edit: ui.doc.Edit) {
+    let rev = a.doc.rev()
+    if a.doc.apply(rev, edit) is .Some(delta) { a.put_caret(delta.at + delta.inserted_len, false) }
+}
+
+priv fn TextArea.put_caret(mut a: TextArea, at: u64, extend: bool) {
+    a.selection = ui.doc.Selection { anchor: if extend { a.selection.anchor } else { at }, caret: at }
+}
+
+/// Where the caret goes from its place by one `unit`.
+priv fn TextArea.target(a: TextArea, unit: ui.CaretUnit, right: bool) -> u64 {
+    let text = a.text()
+    let bytes = std.bytes.of_str(text)
+    let at = a.selection.caret
+    match unit {
+        .Grapheme => step(text, at, right)
+        .Line => {
+            while if right { at < bytes.len() && bytes[at] != '\n' } else { at > 0 && bytes[at - 1] != '\n' } { at = step(text, at, right) }
+            at
+        }
+        .Word => {
+            // Over the gap first, then over the word.
+            while next_is_space(bytes, at, right) is .Some(true) { at = step(text, at, right) }
+            while next_is_space(bytes, at, right) is .Some(false) { at = step(text, at, right) }
+            at
+        }
+    }
+}
+
+priv fn step(text: str, at: u64, right: bool) -> u64 {
+    if right {
+        if at >= text.len() { at } else { std.text.next_grapheme_bytes(std.bytes.of_str(text), at) }
+    } else {
+        if at == 0 { 0 } else { text.floor_char_boundary(at - 1) }
+    }
+}
+
+/// Whether the byte next to `at` is a blank, or `.None` at the end of the text.
+priv fn next_is_space(bytes: Vec<u8>, at: u64, right: bool) -> Option<bool> {
+    if right && at >= bytes.len() || !right && at == 0 { return .None }
+    let b = bytes[if right { at } else { at - 1 }]
+    .Some(b == ' ' || b == '\n' || b == '\t')
+}
+
+/// The lines as drawn: split at line breaks and after `COLUMNS` characters.
+priv fn lines_of(text: str) -> Vec<ui.doc.ByteSpan> {
+    let out: Vec<ui.doc.ByteSpan> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let columns: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            out.push(ui.doc.ByteSpan { start, end: at })
+            at += 1
+            start = at
+            columns = 0
+        } else {
+            if columns == COLUMNS {
+                out.push(ui.doc.ByteSpan { start, end: at })
+                start = at
+                columns = 0
+            }
+            at = step(text, at, true)
+            columns += 1
+        }
+    }
+    out.push(ui.doc.ByteSpan { start, end: at })
+    out
+}
+
+/// The index of the drawn line that holds `at`.
+priv fn line_at(lines: Vec<ui.doc.ByteSpan>, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..lines.len() { if lines[i].start <= at { found = i } }
+    found
+}
+
+/// The byte offset `column` characters into `line`, or its end if it is shorter.
+priv fn offset_in(text: str, line: ui.doc.ByteSpan, column: u64) -> u64 {
+    let at = line.start
+    for _ in 0..column { if at < line.end { at = step(text, at, true) } }
+    at
+}
+
+priv fn TextArea.move_line(mut a: TextArea, down: bool, extend: bool) {
+    let text = a.text()
+    let lines = lines_of(text)
+    let from = line_at(lines, a.selection.caret)
+    if !down && from == 0 { a.put_caret(0, extend); return }
+    if down && from + 1 == lines.len() { a.put_caret(text.len(), extend); return }
+    let column: u64 = 0
+    let at = lines[from].start
+    while at < a.selection.caret { at = step(text, at, true); column += 1 }
+    a.put_caret(offset_in(text, lines[if down { from + 1 } else { from - 1 }], column), extend)
+}
+
+/// Whether the text area handles this input, rather than leaving it to the window.
+priv fn TextArea.takes(a: TextArea, e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button, .. } => button is .Left
+        .Move => a.dragging
+        .Up { .. } | .Cancel | .Text { .. } | .Focus | .Blur => true
+        .Key { key, .. } => !(ui.edit_key(key, e.mods) is .Pass) || key is .Enter | .Space | .Up | .Down
+        _ => false
+    }
+}
+
+/// Applies an input that `takes` accepted. `advance` is the width of one character.
+pub fn TextArea.input(mut a: TextArea, e: ui.InputEvent, advance: f32) needs { Clipboard } {
+    match e.kind {
+        .Down { .. } | .Move => {
+            let text = a.text()
+            let lines = lines_of(text)
+            let row = std.num.max(e.y - PADDING, 0.0) / LINE_HEIGHT
+            let line = lines[std.num.min(row.to_u64(), lines.len() - 1)]
+            let column = (std.num.max(e.x - PADDING, 0.0) / advance + 0.5).to_u64()
+            a.put_caret(offset_in(text, line, column), e.mods.shift || a.dragging)
+            a.dragging = true
+        }
+        .Up { .. } | .Cancel => a.dragging = false
+        .Focus => a.focused = true
+        .Blur => {
+            a.focused = false
+            a.dragging = false
+        }
+        .Text { text } => a.insert(text)
+        .Key { key, .. } => match ui.edit_key(key, e.mods) {
+            .Move { unit, right, extend } => {
+                let at = if !extend && unit is .Grapheme && !a.selection.is_empty() {
+                    if right { a.selection.end() } else { a.selection.start() }
+                } else { a.target(unit, right) }
+                a.put_caret(at, extend)
+            }
+            .Delete { unit, right } => {
+                if a.selection.is_empty() { a.selection.anchor = a.target(unit, right) }
+                a.insert("")
+            }
+            .SelectAll => a.selection = ui.doc.Selection { anchor: 0, caret: a.doc.len() }
+            .Copy => a.copy_selected()
+            .Cut => {
+                a.copy_selected()
+                a.insert("")
+            }
+            .Paste => if Clipboard.read() is .Some(text) { a.insert(text) }
+            .Undo => a.apply(.Undo)
+            .Redo => a.apply(.Redo)
+            .Pass => match key {
+                .Enter => a.insert("\n")
+                .Space => a.insert(" ")
+                .Up => a.move_line(false, e.mods.shift)
+                .Down => a.move_line(true, e.mods.shift)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn TextArea.copy_selected(a: TextArea) needs { Clipboard } {
+    let text = a.text()
+    let part: str = text[a.selection.start()..a.selection.end()].clone()
+    if part != "" { Clipboard.write(part) }
+}
+
+/// `text` from `start` to `end` as drawn: a tab is four blanks.
+priv fn shown(text: str, start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    let part: str = text[start..end].clone()
+    part.replace("\t", "    ")
+}
+
+/// Draws `a`; `send` turns an input and the width of one character into a message.
+pub fn draw_text_area(a: TextArea, mut v: ui.View<Msg>, key: str, send: |move ui.InputEvent, f32| -> Msg) {
+    let theme = ui.Theme.dark()
+    let font = ui.Font.sized(12.0, ui.FACE_MONO)
+    let advance = v.measure_text("0", font)
+    let frame = v.style(ui.Style {
+        pad: ui.Insets.xy(PADDING, PADDING), radius: 6.0, bg: .Some(theme.bg)
+        border_w: 1.0, border: .Some(if a.focused { theme.subtle } else { theme.border })
+    })
+    let ink = v.style(ui.Style { color: .Some(theme.text), font })
+    let caret = v.style(ui.Style { bg: .Some(theme.text) })
+    let marked = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(theme.bg, theme.text, 0.25)) })
+    let text = a.text()
+    let lines = lines_of(text)
+    let caret_line = line_at(lines, a.selection.caret)
+    let width = COLUMNS.to_f32() * advance + 2.0 * PADDING + 4.0
+    v.col(key, ui.Box { w: .Fixed(width), min_h: 10.0 * LINE_HEIGHT, style: frame }) { mut v =>
+        for i in 0..lines.len() {
+            let line = lines[i]
+            v.stack_ix(i, ui.Box { h: .Fixed(LINE_HEIGHT) }) { mut v =>
+                let from = std.num.max(a.selection.start(), line.start)
+                let to = std.num.min(a.selection.end(), line.end)
+                if from < to {
+                    v.row("marked", ui.Box.fill()) { mut v =>
+                        v.spacer("before", .Fixed(v.measure_text(shown(text, line.start, from), font)), .Fill)
+                        v.rect("range", ui.Box { w: .Fixed(v.measure_text(shown(text, from, to), font)), h: .Fill, style: marked })
+                    }
+                }
+                v.text_box("text", shown(text, line.start, line.end), .Fill, .Fill, ink)
+                if a.focused && i == caret_line {
+                    v.row("caret", ui.Box.fill()) { mut v =>
+                        v.spacer("before", .Fixed(v.measure_text(shown(text, line.start, a.selection.caret), font)), .Fill)
+                        v.rect("bar", ui.Box { w: .Fixed(1.5), h: .Fill, style: caret })
+                    }
+                }
+            }
+        }
+    }
+    v.on_input({ move e => if a.takes(e) { .Send(send(move e, advance)) } else { .Pass } })
+}

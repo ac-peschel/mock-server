@@ -1,0 +1,45 @@
+/// The mock HTTP server: its routes, and starting and stopping it from another thread.
+namespace mock_server
+
+priv const ROUTE_HEALTH: u32 = 0
+
+/// Answers every request the mock server receives.
+pub layer MockApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", ROUTE_HEALTH)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        http.Response.text(200, "OK\n")
+    }
+}
+
+/// Reads a TCP port from user input; `.None` unless it is a number from 1 to 65535.
+pub fn parse_port(text: str) -> Option<u16> {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
+/// Binds `port` on 127.0.0.1, so a port that is already taken fails here and not in the background.
+pub fn bind(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    http.BoundServer.bind(http.ServerConfig { port, drain_ms: 500 })?
+}
+
+/// Runs each server sent through `jobs` until it is shut down; returns once `jobs` is closed.
+pub fn run_servers(jobs: std.sync.Channel<http.BoundServer>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { MockApp, http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        while true {
+            let next = try jobs.recv()
+            match move next {
+                .Ok(server) => {
+                    try { server.run()? } catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("mock_server: network error, server stopped")
+                        _ => std.sys.Stdio.eprintln("mock_server: conflicting routes")
+                    }
+                }
+                .Err(_) => return
+            }
+        }
+    }
+}

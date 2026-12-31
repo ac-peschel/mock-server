@@ -1,0 +1,111 @@
+namespace mock_server
+
+test "ports are read from text" {
+    assert parse_port("8080") == .Some(8080u16)
+    assert parse_port(" 1 ") == .Some(1u16)
+    assert parse_port("65535") == .Some(65535u16)
+    assert parse_port("65536") == .None
+    assert parse_port("0") == .None
+    assert parse_port("") == .None
+    assert parse_port("-1") == .None
+    assert parse_port("80a") == .None
+    assert parse_port("99999999999999999999999") == .None
+}
+
+test "health answers 200 and other paths 404" {
+    provide { MockApp } {
+        assert http.call(.Get, "/health").status == 200
+        assert http.call(.Get, "/other").status == 404
+    }
+}
+
+/// Whether a real `GET /health` over a socket gets a 200; `false` too if nothing is listening.
+priv fn is_healthy(port: u16) -> bool needs { std.sys.Net } {
+    let peer = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    try {
+        let fd = std.sys.Net.connect(peer, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+        let reply = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut reply)? > 0 {}
+        (reply.to_str() ?? "").starts_with("HTTP/1.1 200 ")
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wait_until_stopped(mut s: State, control: Control) needs { std.sys.Net, std.tasks.Tasks } {
+    let cmds = ui.Cmds.new<Msg>()
+    for _ in 0..100 {
+        on(mut s, Msg.Poll, mut cmds, control)
+        if s.status == .Stopped { return }
+        std.tasks.sleep(std.time.millis(20)) ?? return
+    }
+}
+
+test "the button starts, stops and restarts a real server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Ask the OS for a free port.
+        let (probe, probe_handle) = bind(0)?
+        let port = probe.port()
+        probe.close()
+        probe_handle.release()
+
+        let control = Control.new()
+        let s = State.new()
+        assert s.port.value == "8080"
+        s.port.set("$port")
+        let cmds = ui.Cmds.new<Msg>()
+        scope {
+            let worker = fork { run_servers(control.jobs) }
+            for _ in 0..2 {
+                on(mut s, Msg.Toggle, mut cmds, control)
+                assert s.status == .Running { port }
+                assert s.port.read_only
+                assert is_healthy(port)
+
+                // A second window can't take the same port.
+                let other = State.new()
+                other.port.set("$port")
+                on(mut other, Msg.Toggle, mut cmds, control)
+                assert other.status is .Failed { .. }
+
+                on(mut s, Msg.Toggle, mut cmds, control)
+                assert s.status == .Stopping
+                wait_until_stopped(mut s, control)
+                assert s.status == .Stopped
+                assert !s.port.read_only
+                assert !is_healthy(port)
+            }
+            std.sync.Channel.close(control.jobs)
+            worker.join_ok()
+        }
+        control.release()
+    }
+}
+
+test "an invalid port is refused" {
+    provide { std.sys.Host } {
+        let control = Control.new()
+        let s = State.new()
+        s.port.set("99999")
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, Msg.Toggle, mut cmds, control)
+        assert s.status is .Failed { .. }
+        assert cmds.is_empty()
+        control.release()
+    }
+}
+
+test "the port can be edited only while no server is running" {
+    provide { std.sys.Host } {
+        let control = Control.new()
+        let s = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+        s.port.select_all()
+        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "9123" } }, mut cmds, control)
+        assert s.port.value == "9123"
+        s.status = .Running { port: 9123 }
+        on(mut s, Msg.PortEdited { change: ui.FieldChange { operation: .Type, selection: s.port.selection, text: "7000" } }, mut cmds, control)
+        assert s.port.value == "9123"
+        control.release()
+    }
+}

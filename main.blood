@@ -1,0 +1,153 @@
+/// The window: a port field and one button that starts and stops the mock server.
+namespace mock_server
+
+priv const DEFAULT_PORT: str = "8080"
+
+@derive(Eq, Show)
+pub enum Status {
+    Stopped
+    Running { port: u16 }
+    Stopping
+    Failed { reason: str }
+}
+
+pub enum Msg {
+    PortEdited { change: ui.FieldChange }
+    Toggle
+    /// Checks whether the background server has ended; repeats while there is one.
+    Poll
+}
+
+pub struct State {
+    port: ui.TextField
+    status: Status = .Stopped
+}
+
+pub fn State.new() -> State {
+    let port = ui.TextField {}
+    port.set(DEFAULT_PORT)
+    State { port }
+}
+
+/// Whether a server exists, so the port can't be edited and `Poll` keeps going.
+priv fn Status.is_active(s: Status) -> bool { s is .Running { .. } | .Stopping }
+
+priv fn Status.text(s: Status) -> str {
+    match s {
+        .Stopped => "Gestoppt"
+        .Running { port } => "Läuft auf http://127.0.0.1:$port"
+        .Stopping => "Wird gestoppt …"
+        .Failed { reason } => reason.clone()
+    }
+}
+
+/// Links the window to the task that runs servers.
+pub struct Control {
+    /// Bound servers on their way to `run_servers`.
+    jobs: std.sync.Channel<http.BoundServer>
+    /// The latest server's handle until `reap` finds that it has ended.
+    current: std.sync.Mutex<Option<http.ServerHandle>>
+}
+
+pub fn Control.new() -> Control {
+    Control { jobs: std.sync.Channel.new<http.BoundServer>(1), current: std.sync.Mutex.new<Option<http.ServerHandle>>(.None) }
+}
+
+pub fn Control.release(move c: Control) needs { std.sys.Net } {
+    let Control { jobs, current } = move c
+    if std.sync.Mutex.into_inner(move current) is .Some(handle) { handle.release() }
+    std.sync.Channel.close_drain(move jobs) { move server => server.close() }
+}
+
+priv fn start(mut s: State, control: Control) needs { std.sys.Net } {
+    let .Some(port) = parse_port(s.port.value) else {
+        s.status = .Failed { reason: "Port muss eine Zahl von 1 bis 65535 sein" }
+        return
+    }
+    match (try bind(port)) {
+        .Ok(bound) => {
+            let (server, handle) = move bound
+            let last = control.current.with { mut slot => std.mem.replace(mut slot, .Some(move handle)) }
+            if move last is .Some(old) { old.release() }
+            // `reap` ran since the last server ended, so the queue is empty and this always fits.
+            match control.jobs.try_send(move server) {
+                .Ok(_) => s.status = .Running { port }
+                .Err(.Full { item }) => item.close()
+                .Err(.Closed { item }) => item.close()
+            }
+        }
+        .Err(_) => s.status = .Failed { reason: "Port $port ist belegt oder nicht erlaubt" }
+    }
+}
+
+/// Asks the running server to stop; `Poll` notices when it has.
+priv fn request_stop(control: Control) {
+    control.current.with { slot => if slot is .Some(handle) { handle.shutdown() } }
+}
+
+/// Drops the handle once its server has ended, and says whether it did.
+priv fn reap(control: Control) -> bool {
+    control.current.with { mut slot =>
+        let done = if slot is .Some(handle) { handle.is_done() } else { true }
+        if done {
+            if slot.take() is .Some(handle) { handle.release() }
+        }
+        done
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let active = s.status.is_active()
+    let theme = ui.Theme.dark()
+    let page = v.style(ui.Style { pad: ui.Insets.xy(24.0, 24.0), bg: .Some(theme.bg) })
+    v.col("page", ui.Box { h: .Fill, gap: 12.0, style: page }) { mut v =>
+        v.text("port_label", "Port", v.style(ui.Style { color: .Some(theme.subtle) }))
+        ui.kit.field(mut v, "port", "Port", s.port, .Dark, { move change => Msg.PortEdited { change } })
+        ui.kit.button(mut v, "toggle", if active { "Stop" } else { "Start" }, .{
+            kind: if active { .Danger } else { .Primary }
+            size: .Lg
+            fill: true
+            disabled: s.status is .Stopping
+        }, .Dark, Msg.Toggle)
+        v.text("status", s.status.text(), v.style(ui.Style { color: .Some(theme.text) }))
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, control: Control) needs { std.sys.Net } {
+    match move msg {
+        .PortEdited { change } => if !s.status.is_active() { let _ = s.port.apply_change(change) }
+        .Toggle => match s.status {
+            .Running { .. } => {
+                request_stop(control)
+                s.status = .Stopping
+            }
+            .Stopping => {}
+            .Stopped | .Failed { .. } => {
+                start(mut s, control)
+                if s.status.is_active() { cmds.after(std.time.millis(100), Msg.Poll) }
+            }
+        }
+        .Poll => if !reap(control) {
+            cmds.after(std.time.millis(100), Msg.Poll)
+        } else {
+            s.status = if s.status is .Stopping { .Stopped } else { .Failed { reason: "Server unerwartet beendet" } }
+        }
+    }
+    s.port.read_only = s.status.is_active()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let control = Control.new()
+        let code: u8 = 0
+        scope {
+            let worker = fork { run_servers(control.jobs) }
+            code = ui.app.run("Mock Server", 360.0, 230.0, State.new(), draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, control) })
+            request_stop(control)
+            std.sync.Channel.close(control.jobs)
+            worker.join_ok()
+        }
+        control.release()
+        code
+    }
+}
